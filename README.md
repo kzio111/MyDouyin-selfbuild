@@ -40,6 +40,13 @@
 
 </div>
 
+> **二改说明（非官方版本）**
+>
+> 本仓库是 [margbug01/MyDouyin](https://github.com/margbug01/MyDouyin) 的**修改版**，遵循上游的 **Apache License 2.0**。
+> 具体改动见 [MODIFICATIONS.md](MODIFICATIONS.md)：1080P/720P 优先 H.265、关闭官方自动更新、自建 GitHub Actions 构建与发版流程。
+> 本项目与上游作者无隶属关系，也未获其背书；使用中遇到的问题请提到本仓库的 Issues。
+
+
 MyDouyin 基于 Go 与 [MyGo](https://github.com/egoist/mygo) 构建，在一个轻量原生窗口内集成 **抖音、红果短剧、TikTok、哔哩哔哩、YouTube、人人视频、TVBox 影视、番茄小说、四平台聚合直播、喜马拉雅** 十种模式与按需扩展的 **插件市场**。无需 Electron、安卓模拟器、FFmpeg 或 Node / Deno / yt-dlp，视频直走系统硬件解码管线，国内平台直连与海外代理自动隔离。
 
 > [!IMPORTANT]
