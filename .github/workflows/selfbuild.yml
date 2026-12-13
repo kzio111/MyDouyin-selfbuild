@@ -136,7 +136,9 @@ jobs:
         if: steps.detect.outputs.changed == 'true' || inputs.force
         run: |
           set -euo pipefail
-          go build ./...
+          # cmd/drama-preview embeds a local clips/ directory that is not in the repo, so
+          # build only what the TV app ships instead of `./...`.
+          go build ./cmd/tvcore ./internal/...
           # The root package's tests paint the MyGo UI and need a window/GPU, which a
           # headless runner does not have; the library packages are the meaningful gate.
           go test -short ./internal/...
