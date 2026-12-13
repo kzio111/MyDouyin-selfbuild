@@ -158,10 +158,13 @@ jobs:
         if: steps.detect.outputs.changed == 'true' || inputs.force
         run: |
           set -euo pipefail
-          find build/dist -name '*.apk' -print
           mkdir -p out
-          find build/dist -name '*.apk' -exec cp {} out/ \;
-          cp build/dist/SHA256SUMS out/SHA256SUMS
+          # Publish arm64-v8a only: Snapdragon 8 Elite devices are 64-bit only and the
+          # 32-bit/universal packages would just waste release space and download time.
+          apk=$(find build/dist -name 'mydouyin-tv-*-arm64-v8a.apk' | head -1)
+          [ -n "$apk" ] || { echo 'no arm64-v8a APK produced' >&2; exit 1; }
+          cp "$apk" out/
+          grep -E 'mydouyin-tv(-api22)?-.*-arm64-v8a\.apk$' build/dist/SHA256SUMS > out/SHA256SUMS
           cat out/SHA256SUMS
           ls -l out
 
