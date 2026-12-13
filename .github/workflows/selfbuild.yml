@@ -1,0 +1,152 @@
+name: self-build
+
+# Keeps this private copy in sync with upstream, re-applies tools/prefer-hevc.patch
+# and builds a signed TV APK. Detection uses `git ls-remote` (no API quota).
+on:
+  schedule:
+    - cron: '30 19 * * *' # 03:30 Asia/Shanghai, daily
+  workflow_dispatch:
+    inputs:
+      force:
+        description: build even when upstream is unchanged
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: self-build
+  cancel-in-progress: true
+
+env:
+  UPSTREAM: https://github.com/margbug01/MyDouyin.git
+  UPSTREAM_BRANCH: main
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.detect.outputs.changed }}
+      sha: ${{ steps.detect.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect upstream update
+        id: detect
+        run: |
+          set -euo pipefail
+          sha=$(git ls-remote "$UPSTREAM" "refs/heads/$UPSTREAM_BRANCH" | cut -f1)
+          [ -n "$sha" ] || { echo "cannot reach upstream"; exit 1; }
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          if git merge-base --is-ancestor "$sha" HEAD 2>/dev/null; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "upstream already merged: $sha"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "new upstream commit: $sha"
+          fi
+
+      - name: Merge upstream and re-apply the HEVC patch
+        if: steps.detect.outputs.changed == 'true' || inputs.force
+        run: |
+          set -euo pipefail
+          git config user.name  "selfbuild"
+          git config user.email "selfbuild@users.noreply.github.com"
+          git fetch --no-tags "$UPSTREAM" "$UPSTREAM_BRANCH"
+          git merge --no-edit FETCH_HEAD
+          bash tools/apply-hevc-patch.sh
+          git add -A
+          git commit -m "sync upstream $(echo ${{ steps.detect.outputs.sha }} | cut -c1-12) + prefer-hevc" || true
+          git push
+
+      - name: Skip when nothing changed
+        if: steps.detect.outputs.changed != 'true' && !inputs.force
+        run: echo "no upstream change; nothing to build"
+
+      - uses: actions/setup-java@v4
+        if: steps.detect.outputs.changed == 'true' || inputs.force
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - uses: actions/setup-go@v5
+        if: steps.detect.outputs.changed == 'true' || inputs.force
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Android SDK / NDK
+        if: steps.detect.outputs.changed == 'true' || inputs.force
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          "$SDK/cmdline-tools/latest/bin/sdkmanager" --install "platforms;android-37" "build-tools;37.0.0" >/dev/null
+          if [ -z "${ANDROID_NDK_HOME:-}" ]; then
+            NDK=$(ls -d "$SDK"/ndk/*/ 2>/dev/null | sort -V | tail -1 || true)
+            if [ -z "$NDK" ]; then
+              "$SDK/cmdline-tools/latest/bin/sdkmanager" --install "ndk;27.2.12479018" >/dev/null
+              NDK=$(ls -d "$SDK"/ndk/*/ | sort -V | tail -1)
+            fi
+            echo "ANDROID_NDK_HOME=${NDK%/}" >> "$GITHUB_ENV"
+          fi
+
+      - name: Release keystore (optional, for a stable signature)
+        if: steps.detect.outputs.changed == 'true' || inputs.force
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${KEYSTORE_BASE64:-}" ]; then
+            echo "::warning::no KEYSTORE_BASE64 secret — the APK will be unsigned"
+            exit 0
+          fi
+          echo "$KEYSTORE_BASE64" | base64 -d > tv/android/release.keystore
+          cat > tv/android/keystore.properties <<EOF
+          storeFile=release.keystore
+          storePassword=$KEYSTORE_PASSWORD
+          keyAlias=$KEY_ALIAS
+          keyPassword=$KEY_PASSWORD
+          EOF
+
+      - name: Build
+        if: steps.detect.outputs.changed == 'true' || inputs.force
+        run: |
+          set -euo pipefail
+          go test -short . ./internal/...
+          ./scripts/build-android-tv.sh --test release --release-dir build/dist
+
+      - name: Collect APKs
+        if: steps.detect.outputs.changed == 'true' || inputs.force
+        run: |
+          set -euo pipefail
+          find build/dist -name '*.apk' -print
+          mkdir -p out
+          find build/dist -name '*.apk' -exec cp {} out/ \;
+          ls -l out
+
+      - uses: actions/upload-artifact@v4
+        if: steps.detect.outputs.changed == 'true' || inputs.force
+        with:
+          name: mydouyin-tv-${{ steps.detect.outputs.sha }}
+          path: out/*.apk
+          if-no-files-found: error
+
+      - name: Publish build as a release
+        if: steps.detect.outputs.changed == 'true' || inputs.force
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="selfbuild-$(date -u +%Y%m%d)-$(echo ${{ steps.detect.outputs.sha }} | cut -c1-7)"
+          gh release create "$tag" out/*.apk \
+            --title "$tag" \
+            --notes "upstream ${{ steps.detect.outputs.sha }}" \
+            --latest

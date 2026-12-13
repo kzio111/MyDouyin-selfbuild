@@ -1,0 +1,52 @@
+diff --git a/internal/dy/client.go b/internal/dy/client.go
+index 74d1207..63cd897 100644
+--- a/internal/dy/client.go
++++ b/internal/dy/client.go
+@@ -1084,8 +1084,8 @@ type qualityClass struct {
+ var qualityClasses = []qualityClass{
+ 	{name: "4K", minShort: 2000, minLong: 3840, allowH265: true},
+ 	{name: "2K", minShort: 1400, minLong: 2560, allowH265: true},
+-	{name: "1080P", minShort: 1080},
+-	{name: "720P", minShort: 720},
++	{name: "1080P", minShort: 1080, allowH265: true},
++	{name: "720P", minShort: 720, allowH265: true},
+ 	{name: "540P", minShort: 540},
+ }
+ 
+@@ -1126,6 +1126,8 @@ func playURL(top addr, gears []struct {
+ 		return cand.Size > 0 && cand.Size < have.Size
+ 	}
+ 	bestSize := int64(0)
++	bestH265Size := int64(0)
++	var bestH265 addr
+ 	h264ByClass := map[string]addr{}
+ 	h265ByClass := map[string]addr{}
+ 	for _, g := range gears {
+@@ -1148,19 +1150,25 @@ func playURL(top addr, gears []struct {
+ 				h264ByClass[cl.name] = g.Addr
+ 			}
+ 		} else if hevc && cl.allowH265 && g.Format == "mp4" {
++			if bestH265Size == 0 || (g.Addr.Size > 0 && g.Addr.Size < bestH265Size) {
++				bestH265, bestH265Size = g.Addr, g.Addr.Size
++			}
+ 			if have, exists := h265ByClass[cl.name]; !exists || smaller(g.Addr, have) {
+ 				h265ByClass[cl.name] = g.Addr
+ 			}
+ 		}
+ 	}
++	if bestH265Size > 0 {
++		best, bestSize = bestH265, bestH265Size
++	}
+ 	if bestSize == 0 {
+ 		best = top
+ 	}
+ 	for _, cl := range qualityClasses {
+-		if a, ok := h264ByClass[cl.name]; ok {
++		if a, ok := h265ByClass[cl.name]; ok {
+ 			pu := find(a)
+ 			qs = append(qs, Quality{Name: cl.name, URL: pu, Size: a.Size, BackupURLs: playBackupURLs(a, pu)})
+-		} else if a, ok := h265ByClass[cl.name]; ok {
++		} else if a, ok := h264ByClass[cl.name]; ok {
+ 			pu := find(a)
+ 			qs = append(qs, Quality{Name: cl.name, URL: pu, Size: a.Size, BackupURLs: playBackupURLs(a, pu)})
+ 		}
