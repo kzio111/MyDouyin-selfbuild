@@ -1,0 +1,4 @@
+# Self-built repo: keep shell scripts and patches LF on every platform.
+*.sh text eol=lf
+*.patch text eol=lf
+*.yml text eol=lf
