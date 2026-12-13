@@ -46,9 +46,9 @@ android {
         abi {
             isEnable = true
             reset()
-            include("arm64-v8a", "armeabi-v7a")
+            include("arm64-v8a")
             // The universal APK is what a local debug build installs on any box.
-            isUniversalApk = true
+            isUniversalApk = false
         }
     }
 

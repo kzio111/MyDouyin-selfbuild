@@ -66,14 +66,14 @@ fi
 if [[ $SKIP_CORE -eq 0 ]]; then
 	echo "==> Go core (scripts/build-android-tv-core.sh)"
 	if [[ $API22 -eq 1 ]]; then
-		ANDROID_API=22 "$ROOT/scripts/build-android-tv-core.sh" --no-copy --out "$core_libs"
+		ANDROID_API=22 "$ROOT/scripts/build-android-tv-core.sh" --abi arm64-v8a --no-copy --out "$core_libs"
 	else
-		"$ROOT/scripts/build-android-tv-core.sh"
+		"$ROOT/scripts/build-android-tv-core.sh" --abi arm64-v8a
 	fi
 fi
 
 missing=()
-for abi in arm64-v8a armeabi-v7a; do
+for abi in arm64-v8a; do
 	[[ -f "$core_libs/$abi/libmydouyin_core.so" ]] || missing+=("$abi")
 done
 if [[ ${#missing[@]} -gt 0 ]]; then
@@ -109,7 +109,7 @@ if [[ -n $RELEASE_DIR ]]; then
 	fi
 	version=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$ROOT/mygo.json")
 	mkdir -p "$RELEASE_DIR/android-tv"
-	for abi in arm64-v8a armeabi-v7a universal; do
+	for abi in arm64-v8a; do
 		apk="$out/app-$abi-release.apk"
 		[[ -f $apk ]] || { echo "missing $apk" >&2; exit 1; }
 		name="$asset_prefix-$version-$abi.apk"
