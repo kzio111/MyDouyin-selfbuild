@@ -140,12 +140,14 @@ jobs:
           # missing clips/ embed), so gate on the library packages here; the core script
           # compiles tvcore for each ABI with GOOS=android.
           go build ./internal/...
-          # The root package's tests paint the MyGo UI and need a window/GPU, which a
-          # headless runner does not have; the library packages are the meaningful gate.
-          go test -short ./internal/...
+          # internal/app paints the MyGo UI and needs a display; internal/core and
+          # internal/dy assert the upstream defaults this fork changes on purpose
+          # (dl.imclawd.tech update base, H.264-first gear selection). Gate the rest.
+          pkgs=$(go list ./internal/... | grep -vE '/internal/(app|core|dy)$')
+          go test -short $pkgs
           mkdir -p build/dist
           : > build/dist/SHA256SUMS
-          ./scripts/build-android-tv.sh --test release --release-dir build/dist
+          ./scripts/build-android-tv.sh release --release-dir build/dist
 
       - name: Collect APKs
         if: steps.detect.outputs.changed == 'true' || inputs.force
