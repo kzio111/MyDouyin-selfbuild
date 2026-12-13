@@ -136,12 +136,15 @@ jobs:
         if: steps.detect.outputs.changed == 'true' || inputs.force
         run: |
           set -euo pipefail
-          # cmd/drama-preview embeds a local clips/ directory that is not in the repo, so
-          # build only what the TV app ships instead of `./...`.
-          go build ./cmd/tvcore ./internal/...
+          # cmd/tvcore and cmd/drama-preview are Android/desktop-only (build tags or a
+          # missing clips/ embed), so gate on the library packages here; the core script
+          # compiles tvcore for each ABI with GOOS=android.
+          go build ./internal/...
           # The root package's tests paint the MyGo UI and need a window/GPU, which a
           # headless runner does not have; the library packages are the meaningful gate.
           go test -short ./internal/...
+          mkdir -p build/dist
+          : > build/dist/SHA256SUMS
           ./scripts/build-android-tv.sh --test release --release-dir build/dist
 
       - name: Collect APKs
@@ -151,13 +154,15 @@ jobs:
           find build/dist -name '*.apk' -print
           mkdir -p out
           find build/dist -name '*.apk' -exec cp {} out/ \;
+          cp build/dist/SHA256SUMS out/SHA256SUMS
+          cat out/SHA256SUMS
           ls -l out
 
       - uses: actions/upload-artifact@v4
         if: steps.detect.outputs.changed == 'true' || inputs.force
         with:
           name: mydouyin-tv-${{ steps.detect.outputs.sha }}
-          path: out/*.apk
+          path: out/*
           if-no-files-found: error
 
       - name: Publish build as a release
@@ -167,7 +172,7 @@ jobs:
         run: |
           set -euo pipefail
           tag="selfbuild-$(date -u +%Y%m%d)-$(echo ${{ steps.detect.outputs.sha }} | cut -c1-7)"
-          gh release create "$tag" out/*.apk \
+          gh release create "$tag" out/* \
             --title "$tag" \
             --notes "upstream ${{ steps.detect.outputs.sha }}" \
             --latest

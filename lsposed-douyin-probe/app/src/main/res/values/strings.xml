@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">MyDouyin 播放信息</string>
+    <string name="module_description">在 MyDouyin 第三方播放器内以悬浮卡片实时显示当前视频的分辨率、码率(Mbps / MB/s)与编码格式(H.264 / H.265)</string>
+</resources>
