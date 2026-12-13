@@ -1,24 +1,22 @@
 #!/usr/bin/env bash
-# Idempotently apply tools/prefer-hevc.patch (H.265 first) on top of the current tree.
-# Safe to run after every upstream merge: exits 0 when the change is already there.
-set -euo pipefail
+# Idempotently apply every tools/*.patch on top of the current tree.
+# Safe after an upstream merge: already-applied patches are skipped.
+set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
-if git apply --check --reverse tools/prefer-hevc.patch >/dev/null 2>&1; then
-	echo "prefer-hevc: already applied"
-	exit 0
-fi
-if git apply --check tools/prefer-hevc.patch >/dev/null 2>&1; then
-	git apply tools/prefer-hevc.patch
-	echo "prefer-hevc: applied"
-	exit 0
-fi
-if git apply --3way tools/prefer-hevc.patch; then
-	echo "prefer-hevc: applied with 3-way merge"
-	exit 0
-fi
-
-echo "prefer-hevc: conflict — internal/dy/client.go needs a manual fix:" >&2
-echo "  1. qualityClasses: 1080P / 720P need allowH265: true" >&2
-echo "  2. playURL: prefer h265ByClass and bestH265 over the H.264 picks" >&2
-exit 1
+rc=0
+for patch in tools/*.patch; do
+	[ -e "$patch" ] || continue
+	name=$(basename "$patch")
+	if git apply --check --reverse "$patch" >/dev/null 2>&1; then
+		echo "$name: already applied"
+	elif git apply --check "$patch" >/dev/null 2>&1; then
+		git apply "$patch" && echo "$name: applied"
+	elif git apply --3way "$patch"; then
+		echo "$name: applied with 3-way merge"
+	else
+		echo "$name: CONFLICT — fix by hand (see h265-patch/README.md)" >&2
+		rc=1
+	fi
+done
+exit $rc

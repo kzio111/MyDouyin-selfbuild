@@ -1,0 +1,24 @@
+diff --git a/internal/core/update.go b/internal/core/update.go
+index 98b9791..08b2a46 100644
+--- a/internal/core/update.go
++++ b/internal/core/update.go
+@@ -179,7 +179,19 @@ func releaseGet(ctx context.Context, name string) (*http.Response, error) {
+ }
+ 
+ // checkUpdate is GET /api/v1/update?abis=arm64-v8a,armeabi-v7a.
++
++// selfBuilt is true in this fork: its APK is signed with a private key, so the official
++// release cannot be installed over it.
++const selfBuilt = true
++
+ func (c *Core) checkUpdate(r *http.Request) (any, error) {
++	// selfBuilt marks a fork that signs its own APK: the official release can never be installed
++	// over it (INSTALL_FAILED_UPDATE_INCOMPATIBLE), so checking the official mirror only ends in a
++	// dead-end update prompt. Remove this block to re-enable the official updater.
++	if selfBuilt {
++		current, _, _ := strings.Cut(c.cfg.AppVersion, "-")
++		return TVUpdate{Current: current, Latest: current}, nil
++	}
+ 	_ = updateProxy.Set(c.env.settings.Get().ProxyURL)
+ 	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+ 	defer cancel()
