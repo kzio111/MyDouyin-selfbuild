@@ -28,7 +28,7 @@ import (
 // retried on GitHub (netproxy.WithReleaseMirror).
 
 // releaseBase is where the release files are; tests point it elsewhere.
-var releaseBase = "https://dl.imclawd.tech/mydouyin/"
+var releaseBase = "https://gh-proxy.com/https://github.com/kzio111/MyDouyin-selfbuild/releases/latest/download/"
 
 var updateProxy netproxy.Resolver
 
