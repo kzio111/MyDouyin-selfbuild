@@ -88,10 +88,15 @@ jobs:
           [ -x "$SDKM" ] || SDKM="$(command -v sdkmanager || true)"
           if [ -n "$SDKM" ]; then
             yes | "$SDKM" --licenses >/dev/null 2>&1 || true
-            # The platform package name moves with SDK releases; missing ones are skipped and
-            # AGP downloads exactly what compileSdk asks for.
-            for pkg in "platforms;android-37" "platforms;android-37.2" "build-tools;37.0.0" "platform-tools"; do
-              "$SDKM" --install "$pkg" >/dev/null 2>&1 || echo "skip $pkg (not in this channel)"
+            # compileSdk is 37.2; the package may only exist in the preview channel, so try both
+            # before giving up (AGP can still fetch it once the licences are accepted).
+            install_pkg() {
+              "$SDKM" --install "$1" >/dev/null 2>&1 \
+                || "$SDKM" --channel=3 --install "$1" >/dev/null 2>&1 \
+                || echo "skip $1 (not in this channel)"
+            }
+            for pkg in "platform-tools" "platforms;android-37.2" "platforms;android-37" "build-tools;37.0.0"; do
+              install_pkg "$pkg"
             done
           else
             echo "no sdkmanager found; AGP will fetch SDK packages"
@@ -174,7 +179,11 @@ jobs:
         run: |
           set -euo pipefail
           tag="selfbuild-$(date -u +%Y%m%d)-$(echo ${{ steps.detect.outputs.sha }} | cut -c1-7)"
-          gh release create "$tag" out/* \
-            --title "$tag" \
-            --notes "upstream ${{ steps.detect.outputs.sha }}" \
-            --latest
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" out/* --clobber
+          else
+            gh release create "$tag" out/* \
+              --title "$tag" \
+              --notes "upstream ${{ steps.detect.outputs.sha }}" \
+              --latest
+          fi
