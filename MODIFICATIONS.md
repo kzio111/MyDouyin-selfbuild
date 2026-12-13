@@ -15,7 +15,7 @@
 | --- | --- | --- |
 | 1080P / 720P 档位允许 H.265 | `internal/dy/client.go`（`qualityClasses`） | 上游只有 4K/2K 允许 HEVC，1080P 的 H.265 档位会被直接丢弃 |
 | 选流优先 H.265 | `internal/dy/client.go`（`playURL`） | 新增 `bestH265`，默认流与画质列表都改成“先 HEVC，缺失再回退 H.264” |
-| 更新检查指向本仓库 | `internal/core/update.go`（`releaseBase`） | 官方更新源换成 `gh-proxy.com` 镜像下的本仓库 Release，App 只会提示并下载本仓库的包 |
+| 更新检查指向本仓库 | `internal/core/update.go`（`releaseBase` / `releaseGet`） | 更新源改为本仓库 Release：先直连 GitHub，失败再回落 `gh-proxy.com` 镜像；同时移除了自签名版本屏蔽更新的短路 |
 | 自建构建流程 | `.github/workflows/selfbuild.yml` | 用 `git ls-remote` 检测上游提交、合并、重放补丁、`go test`、构建 APK 并发 Release |
 | 补丁化维护 | `tools/*.patch`、`tools/apply-hevc-patch.sh` | 上游更新后自动重放补丁；冲突时脚本明确报错 |
 

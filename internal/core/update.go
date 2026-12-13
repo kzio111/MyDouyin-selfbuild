@@ -28,7 +28,11 @@ import (
 // retried on GitHub (netproxy.WithReleaseMirror).
 
 // releaseBase is where the release files are; tests point it elsewhere.
-var releaseBase = "https://gh-proxy.com/https://github.com/kzio111/MyDouyin-selfbuild/releases/latest/download/"
+var releaseBase = "https://github.com/kzio111/MyDouyin-selfbuild/releases/latest/download/"
+
+// releaseFallback serves the same files through a mirror when GitHub is unreachable. Mirrors cache
+// by path, so it is only used after the direct request fails.
+var releaseFallback = "https://gh-proxy.com/https://github.com/kzio111/MyDouyin-selfbuild/releases/latest/download/"
 
 var updateProxy netproxy.Resolver
 
@@ -163,35 +167,31 @@ func parseSums(r io.Reader) map[string]string {
 }
 
 func releaseGet(ctx context.Context, name string) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, releaseBase+name, nil)
-	if err != nil {
-		return nil, err
+	var lastErr error
+	for _, base := range []string{releaseBase, releaseFallback} {
+		if base == "" {
+			continue
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+name, nil)
+		if err != nil {
+			return nil, err
+		}
+		resp, err := updateClient.Do(req)
+		if err == nil && resp.StatusCode == http.StatusOK {
+			return resp, nil
+		}
+		if resp != nil {
+			resp.Body.Close()
+			lastErr = fmt.Errorf("%s：HTTP %d", name, resp.StatusCode)
+		} else {
+			lastErr = err
+		}
 	}
-	resp, err := updateClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode != http.StatusOK {
-		resp.Body.Close()
-		return nil, fmt.Errorf("%s：HTTP %d", name, resp.StatusCode)
-	}
-	return resp, nil
+	return nil, lastErr
 }
 
 // checkUpdate is GET /api/v1/update?abis=arm64-v8a,armeabi-v7a.
-
-// selfBuilt is true in this fork: its APK is signed with a private key, so the official
-// release cannot be installed over it.
-const selfBuilt = true
-
 func (c *Core) checkUpdate(r *http.Request) (any, error) {
-	// selfBuilt marks a fork that signs its own APK: the official release can never be installed
-	// over it (INSTALL_FAILED_UPDATE_INCOMPATIBLE), so checking the official mirror only ends in a
-	// dead-end update prompt. Remove this block to re-enable the official updater.
-	if selfBuilt {
-		current, _, _ := strings.Cut(c.cfg.AppVersion, "-")
-		return TVUpdate{Current: current, Latest: current}, nil
-	}
 	_ = updateProxy.Set(c.env.settings.Get().ProxyURL)
 	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
 	defer cancel()
