@@ -225,6 +225,13 @@ jobs:
               --notes "upstream ${{ steps.detect.outputs.sha }}" \
               --latest
           fi
+          # Keep only the newest app build: drop older selfbuild-* releases (and their tags).
+          # probe-* releases (the LSPosed module) are left alone.
+          for old in $(gh release list --limit 100 --json tagName --jq '.[].tagName' | grep '^selfbuild-' | grep -vx "$tag"); do
+            echo "removing old release $old"
+            gh release delete "$old" --yes --cleanup-tag || true
+          done
+
 
 
 
