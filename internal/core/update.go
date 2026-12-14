@@ -28,11 +28,11 @@ import (
 // retried on GitHub (netproxy.WithReleaseMirror).
 
 // releaseBase is where the release files are; tests point it elsewhere.
-var releaseBase = "https://github.com/kzio111/MyDouyin-selfbuild/releases/latest/download/"
+var releaseBase = "https://gh-proxy.com/https://github.com/kzio111/MyDouyin-selfbuild/releases/latest/download/"
 
-// releaseFallback serves the same files through a mirror when GitHub is unreachable. Mirrors cache
-// by path, so it is only used after the direct request fails.
-var releaseFallback = "https://gh-proxy.com/https://github.com/kzio111/MyDouyin-selfbuild/releases/latest/download/"
+// releaseFallback is the same files on GitHub, used when the mirror is down. The mirror caches by
+// path, so a manifest can lag one release until its cache expires.
+var releaseFallback = "https://github.com/kzio111/MyDouyin-selfbuild/releases/latest/download/"
 
 var updateProxy netproxy.Resolver
 
@@ -193,7 +193,7 @@ func releaseGet(ctx context.Context, name string) (*http.Response, error) {
 // checkUpdate is GET /api/v1/update?abis=arm64-v8a,armeabi-v7a.
 func (c *Core) checkUpdate(r *http.Request) (any, error) {
 	_ = updateProxy.Set(c.env.settings.Get().ProxyURL)
-	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 40*time.Second)
 	defer cancel()
 	resp, err := releaseGet(ctx, "SHA256SUMS")
 	if err != nil {
