@@ -93,6 +93,15 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
+          cache: gradle
+
+      - name: Cache Go build
+        if: steps.detect.outputs.changed == 'true' || inputs.force
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/go-build
+          key: go-build-${{ runner.os }}-${{ hashFiles('go.sum') }}
+          restore-keys: go-build-${{ runner.os }}-
 
       - uses: actions/setup-go@v5
         if: steps.detect.outputs.changed == 'true' || inputs.force
@@ -216,6 +225,7 @@ jobs:
               --notes "upstream ${{ steps.detect.outputs.sha }}" \
               --latest
           fi
+
 
 
 
