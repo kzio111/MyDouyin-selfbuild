@@ -9,6 +9,7 @@ final class SettingsViewController: UIViewController {
     private let router: AppRouting
     private let tableView = UITableView(frame: .zero, style: .insetGrouped)
     private var suppressNextReload = false
+    private var coreHealth: CoreHealth?
 
     private enum Section: Int, CaseIterable {
         case companion
@@ -47,6 +48,7 @@ final class SettingsViewController: UIViewController {
     private enum PlatformRow: Int, CaseIterable {
         case visibilityAndGroups
         case accountsAndProxy
+        case pluginMarket
     }
 
     private enum AboutRow: Int, CaseIterable {
@@ -79,6 +81,38 @@ final class SettingsViewController: UIViewController {
         super.viewWillAppear(animated)
         navigationController?.navigationBar.prefersLargeTitles = false
         tableView.reloadData()
+        refreshCoreHealth()
+    }
+
+    /// GET /api/v1/health, for the 内核桥接 row and the diagnostics report.
+    private func refreshCoreHealth() {
+        guard let client = store.coreClient else {
+            coreHealth = nil
+            return
+        }
+        Task { [weak self] in
+            let health = try? await client.health()
+            guard let self else { return }
+            self.coreHealth = health
+            self.tableView.reloadData()
+        }
+    }
+
+    private var appVersion: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
+    }
+
+    /// The Go core's state in one line: running with its address and version, not linked, or why it failed.
+    private var coreBridgeSummary: String {
+        switch store.coreState {
+        case .running(let endpoint):
+            let host = URL(string: endpoint.apiBaseUrl).map { "\($0.host ?? ""):\($0.port ?? 0)" } ?? endpoint.apiBaseUrl
+            guard let coreHealth else { return "运行中 · \(host)" }
+            let version = coreHealth.version.isEmpty ? "" : " · v\(coreHealth.version)"
+            return (coreHealth.ok ? "运行中 · " : "无响应 · ") + host + version
+        default:
+            return store.coreStateDescription
+        }
     }
 
     private func setupTableView() {
@@ -126,6 +160,18 @@ final class SettingsViewController: UIViewController {
             name: .myDouyinModeDidChange,
             object: store
         )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleCoreStateDidChange),
+            name: .myDouyinCoreStateDidChange,
+            object: store
+        )
+    }
+
+    @objc private func handleCoreStateDidChange() {
+        guard isViewLoaded else { return }
+        refreshCoreHealth()
+        tableView.reloadData()
     }
 
     @objc private func handleStoreUpdate() {
@@ -306,8 +352,9 @@ final class SettingsViewController: UIViewController {
 
         let report = """
         [MyDouyin 诊断信息]
-        版本: v0.4.0 (UIKit 原生页面预览)
-        内核桥接: Mock 数据层 · 待接入 internal/core
+        版本: v\(appVersion)
+        内核桥接: \(coreBridgeSummary)
+        内核接口: \(store.coreClient?.apiBaseURL.absoluteString ?? "无") | 伴侣在线: \(coreHealth?.companionOnline == true ? "是" : "否")
         运行环境: \(platformName) \(UIDevice.current.systemVersion) (\(UIDevice.current.model))
         外观主题: \(s.appearance.label) | 竖屏氛围光: \(s.oledAmbientGlow ? "开" : "关")
         当前平台: \(store.activeMode.label) (\(store.activeMode.rawValue)) | 默认启动: \(s.defaultMode.label)
@@ -561,6 +608,15 @@ extension SettingsViewController: UITableViewDataSource, UITableViewDelegate {
                     showsDisclosure: true,
                     tabularValue: true
                 )
+            case .pluginMarket:
+                cell.configure(
+                    symbol: "puzzlepiece.extension",
+                    badgeColor: SettingsPalette.cobalt,
+                    title: "插件市场",
+                    value: store.installedPlugins.map { "\($0.count) 已安装" },
+                    showsDisclosure: true,
+                    tabularValue: true
+                )
             }
             return cell
 
@@ -576,7 +632,7 @@ extension SettingsViewController: UITableViewDataSource, UITableViewDelegate {
                     symbol: "info.circle",
                     badgeColor: SettingsPalette.slate,
                     title: "当前版本",
-                    value: "v0.4.0 · UIKit 原生页面预览",
+                    value: "v\(appVersion)",
                     showsDisclosure: false,
                     selectable: false
                 )
@@ -585,7 +641,7 @@ extension SettingsViewController: UITableViewDataSource, UITableViewDelegate {
                     symbol: "cpu",
                     badgeColor: SettingsPalette.graphite,
                     title: "内核桥接状态",
-                    value: "Mock 数据层 · 待接入 internal/core",
+                    value: coreBridgeSummary,
                     showsDisclosure: false,
                     selectable: false
                 )
@@ -646,8 +702,9 @@ extension SettingsViewController: UITableViewDataSource, UITableViewDelegate {
                 let vc = PlatformManagementViewController(store: store)
                 navigationController?.pushViewController(vc, animated: true)
             case .accountsAndProxy:
-                let vc = AccountAndProxyViewController(store: store)
-                navigationController?.pushViewController(vc, animated: true)
+                router.openAccounts(highlighting: nil, from: self)
+            case .pluginMarket:
+                navigationController?.pushViewController(PluginMarketViewController(store: store), animated: true)
             }
 
         case .about:

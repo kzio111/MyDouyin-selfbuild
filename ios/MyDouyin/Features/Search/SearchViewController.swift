@@ -8,44 +8,90 @@ final class SearchViewController: UIViewController {
     private struct HotTrendItem {
         let rank: Int
         let keyword: String
-        let platformLabel: String
         let mode: ModeID
     }
 
     private enum SearchSection {
         case recent([String])
-        case hotTrends([HotTrendItem])
+        /// One platform's hot searches: all of them, or its top few in the 全部 overview.
+        case hotTrends(mode: ModeID, items: [HotTrendItem], isPreview: Bool)
+        /// What is typed (searched on tap) followed by the core's completions.
+        case suggestions([String])
         case results(SearchSectionData, isSingleScope: Bool)
+        case message(SearchMessage)
+        case aiAnswer(String, mode: ModeID)
 
         var itemCount: Int {
             switch self {
+            case .aiAnswer: return 1
             case .recent(let words): return words.count
-            case .hotTrends(let trends): return trends.count
+            case .hotTrends(_, let trends, _): return trends.count
+            case .suggestions(let words): return words.count
             case .results(let data, _): return data.items.count
+            case .message: return 1
             }
         }
+    }
+
+    fileprivate enum SearchMessage {
+        case loading
+        case empty(String)
+        /// A failed search or one platform's error; `action` is the fix the button offers.
+        case failed(text: String, action: CoreErrorAction, source: ModeID?)
+        case loadMore(sectionId: String)
     }
 
     private let store: AppStore
     private let router: AppRouting
 
+    /// Where a search goes: one platform (fast, the default), or every platform at once (slow).
+    private enum SearchTarget: Hashable {
+        case all
+        case platform(ModeID)
+
+        var mode: ModeID? {
+            if case .platform(let mode) = self { return mode }
+            return nil
+        }
+    }
+
+    /// Built-in platforms whose core adapter has a hot-search list (`Hot` in internal/core).
+    private static let hotSearchModes: Set<ModeID> = [.douyin, .bili, .hongguo, .renren, .ximalaya]
+    private static let previewCount = 5
+
     private var currentQuery: String = ""
-    private var isCurrentModeOnly: Bool = false
-    private var dismissedRecentWords: Set<String> = []
+    private var target: SearchTarget
+    /// The platform's POST /api/v1/modes/{mode}/ai_search instead of its search, for plugins that have it.
+    private var usesAISearch = false
+    private var aiAnswer = ""
     private var sections: [SearchSection] = []
+    private var hotByMode: [ModeID: [String]] = [:]
+    private var hotLoading: Set<ModeID> = []
+    private var suggestions: [String] = []
+    /// The query whose results (or failure) are on screen.
+    private var submittedQuery = ""
+    private var results: [SearchSectionData] = []
+    private var isSearching = false
+    private var searchError: (any Error)?
+    private var loadingMoreId: String?
+    private var suggestTask: Task<Void, Never>?
+    private var searchTask: Task<Void, Never>?
 
     private let headerContainer = UIView()
     private let searchPillView = UIView()
     private let searchIconView = UIImageView()
     private let searchTextField = UITextField()
     private let clearButton = UIButton(type: .system)
-    private let scopeControl = UISegmentedControl(items: ["全平台聚合", "仅当前平台"])
+    private let platformScroll = UIScrollView()
+    private let platformStack = UIStackView()
+    private let aiControl = UISegmentedControl(items: ["搜索", "AI 找片"])
     private let headerHairline = UIView()
     private var collectionView: UICollectionView!
 
     init(store: AppStore, router: AppRouting) {
         self.store = store
         self.router = router
+        self.target = .platform(store.activeMode)
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -61,8 +107,9 @@ final class SearchViewController: UIViewController {
 
         setupSearchHeader()
         setupCollectionView()
-        updateScopeTitles()
+        updateTargetControls()
         rebuildSections()
+        loadHot(for: [target.mode ?? store.activeMode])
 
         registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: SearchViewController, _) in
             self.updateSearchPillChrome(focused: self.searchTextField.isFirstResponder)
@@ -78,6 +125,12 @@ final class SearchViewController: UIViewController {
             self,
             selector: #selector(handleAudioDidChange),
             name: .myDouyinAudioDidChange,
+            object: store
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleSettingsDidChange),
+            name: .myDouyinSettingsDidChange,
             object: store
         )
     }
@@ -122,10 +175,21 @@ final class SearchViewController: UIViewController {
         clearButton.translatesAutoresizingMaskIntoConstraints = false
         searchPillView.addSubview(clearButton)
 
-        scopeControl.selectedSegmentIndex = 0
-        scopeControl.addTarget(self, action: #selector(handleScopeChanged), for: .valueChanged)
-        scopeControl.translatesAutoresizingMaskIntoConstraints = false
-        headerContainer.addSubview(scopeControl)
+        platformScroll.showsHorizontalScrollIndicator = false
+        platformScroll.alwaysBounceHorizontal = true
+        platformStack.axis = .horizontal
+        platformStack.spacing = Theme.Space.sm
+        platformStack.translatesAutoresizingMaskIntoConstraints = false
+        platformScroll.addSubview(platformStack)
+
+        aiControl.selectedSegmentIndex = 0
+        aiControl.addTarget(self, action: #selector(handleAIScopeChanged), for: .valueChanged)
+
+        let controls = UIStackView(arrangedSubviews: [platformScroll, aiControl])
+        controls.axis = .vertical
+        controls.spacing = Theme.Space.sm
+        controls.translatesAutoresizingMaskIntoConstraints = false
+        headerContainer.addSubview(controls)
 
         headerHairline.backgroundColor = Theme.hairline
         headerHairline.translatesAutoresizingMaskIntoConstraints = false
@@ -158,10 +222,20 @@ final class SearchViewController: UIViewController {
             clearButton.widthAnchor.constraint(equalToConstant: 44),
             clearButton.heightAnchor.constraint(equalToConstant: 44),
 
-            scopeControl.topAnchor.constraint(equalTo: searchPillView.bottomAnchor, constant: Theme.Space.md),
-            scopeControl.leadingAnchor.constraint(equalTo: headerContainer.leadingAnchor, constant: Theme.Space.lg),
-            scopeControl.trailingAnchor.constraint(equalTo: headerContainer.trailingAnchor, constant: -Theme.Space.lg),
-            scopeControl.bottomAnchor.constraint(equalTo: headerContainer.bottomAnchor, constant: -Theme.Space.md),
+            controls.topAnchor.constraint(equalTo: searchPillView.bottomAnchor, constant: Theme.Space.md),
+            controls.leadingAnchor.constraint(equalTo: headerContainer.leadingAnchor),
+            controls.trailingAnchor.constraint(equalTo: headerContainer.trailingAnchor),
+            controls.bottomAnchor.constraint(equalTo: headerContainer.bottomAnchor, constant: -Theme.Space.md),
+
+            platformScroll.heightAnchor.constraint(equalToConstant: 34),
+            platformStack.topAnchor.constraint(equalTo: platformScroll.contentLayoutGuide.topAnchor),
+            platformStack.bottomAnchor.constraint(equalTo: platformScroll.contentLayoutGuide.bottomAnchor),
+            platformStack.leadingAnchor.constraint(equalTo: platformScroll.contentLayoutGuide.leadingAnchor, constant: Theme.Space.lg),
+            platformStack.trailingAnchor.constraint(equalTo: platformScroll.contentLayoutGuide.trailingAnchor, constant: -Theme.Space.lg),
+            platformStack.heightAnchor.constraint(equalTo: platformScroll.frameLayoutGuide.heightAnchor),
+
+            aiControl.leadingAnchor.constraint(equalTo: controls.leadingAnchor, constant: Theme.Space.lg),
+            aiControl.trailingAnchor.constraint(equalTo: controls.trailingAnchor, constant: -Theme.Space.lg),
 
             headerHairline.leadingAnchor.constraint(equalTo: headerContainer.leadingAnchor),
             headerHairline.trailingAnchor.constraint(equalTo: headerContainer.trailingAnchor),
@@ -183,9 +257,76 @@ final class SearchViewController: UIViewController {
         }
     }
 
-    private func updateScopeTitles() {
-        scopeControl.setTitle("全平台聚合", forSegmentAt: 0)
-        scopeControl.setTitle("仅 \(store.activeMode.label)", forSegmentAt: 1)
+    /// The platforms the chip row offers: every visible one, in the app's group order.
+    private var platformModes: [ModeID] {
+        store.visibleGroups.flatMap { store.visibleModes(in: $0) }
+    }
+
+    private func hasHotSearch(_ mode: ModeID) -> Bool {
+        Self.hotSearchModes.contains(mode) || store.pluginCapabilities(of: mode).contains(.suggest)
+    }
+
+    private func offersAISearch(_ target: SearchTarget) -> Bool {
+        target.mode.map { store.pluginCapabilities(of: $0).contains(.aiSearch) } ?? false
+    }
+
+    /// The chip row, the AI toggle and the placeholder, from `target`.
+    private func updateTargetControls() {
+        if let mode = target.mode, !platformModes.contains(mode) {
+            target = .platform(store.activeMode)
+        }
+        if !offersAISearch(target) { usesAISearch = false }
+
+        platformStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        let chips: [(SearchTarget, String)] = [(.all, "全部")] + platformModes.map { (.platform($0), $0.label) }
+        for (chipTarget, title) in chips {
+            platformStack.addArrangedSubview(makePlatformChip(title: title, target: chipTarget))
+        }
+
+        aiControl.isHidden = !offersAISearch(target)
+        aiControl.selectedSegmentIndex = usesAISearch ? 1 : 0
+        let placeholder: String
+        switch target {
+        case .all: placeholder = "在所有平台里搜（较慢）"
+        case .platform(let mode): placeholder = usesAISearch ? "用一句话描述想看的剧情或感觉" : "搜索\(mode.label)"
+        }
+        searchTextField.attributedPlaceholder = NSAttributedString(
+            string: placeholder,
+            attributes: [.foregroundColor: Theme.textTertiary]
+        )
+    }
+
+    private func makePlatformChip(title: String, target chipTarget: SearchTarget) -> UIButton {
+        let selected = chipTarget == target
+        let accent = Theme.accent(for: chipTarget.mode ?? store.activeMode)
+        var config = UIButton.Configuration.filled()
+        config.cornerStyle = .capsule
+        config.baseBackgroundColor = selected ? accent : Theme.surface
+        config.baseForegroundColor = selected ? .white : Theme.textSecondary
+        config.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 14, bottom: 6, trailing: 14)
+        var titleAttributes = AttributeContainer()
+        titleAttributes.font = UIFont.systemFont(ofSize: 14, weight: selected ? .semibold : .medium)
+        config.attributedTitle = AttributedString(title, attributes: titleAttributes)
+        let button = UIButton(configuration: config)
+        button.accessibilityTraits = selected ? [.button, .selected] : .button
+        button.addAction(UIAction { [weak self] _ in self?.selectTarget(chipTarget) }, for: .touchUpInside)
+        return button
+    }
+
+    /// A chip, or a hot word from another platform: the hot list and the search follow the platform.
+    private func selectTarget(_ newTarget: SearchTarget, search: Bool = true) {
+        guard newTarget != target else { return }
+        target = newTarget
+        updateTargetControls()
+        switch newTarget {
+        case .all: loadHot(for: platformModes.filter(hasHotSearch))
+        case .platform(let mode): loadHot(for: [mode])
+        }
+        if search, !submittedQuery.isEmpty {
+            submitSearch(submittedQuery)
+        } else {
+            rebuildSections()
+        }
     }
 
     // MARK: - Collection View
@@ -207,6 +348,8 @@ final class SearchViewController: UIViewController {
 
         collectionView.register(RecentSearchChipCell.self, forCellWithReuseIdentifier: RecentSearchChipCell.reuseId)
         collectionView.register(HotTrendRowCell.self, forCellWithReuseIdentifier: HotTrendRowCell.reuseId)
+        collectionView.register(SearchMessageCell.self, forCellWithReuseIdentifier: SearchMessageCell.reuseId)
+        collectionView.register(SearchAIAnswerCell.self, forCellWithReuseIdentifier: SearchAIAnswerCell.reuseId)
         collectionView.register(ShortVideoCardCell.self, forCellWithReuseIdentifier: ShortVideoCardCell.reuseId)
         collectionView.register(DramaPosterCardCell.self, forCellWithReuseIdentifier: DramaPosterCardCell.reuseId)
         collectionView.register(LandscapeVideoCardCell.self, forCellWithReuseIdentifier: LandscapeVideoCardCell.reuseId)
@@ -257,7 +400,25 @@ final class SearchViewController: UIViewController {
             layoutSection.boundarySupplementaryItems = [makeHeaderItem(height: 34)]
             return layoutSection
 
-        case .hotTrends:
+        case .aiAnswer:
+            let itemSize = NSCollectionLayoutSize(widthDimension: .fractionalWidth(1.0), heightDimension: .estimated(96))
+            let item = NSCollectionLayoutItem(layoutSize: itemSize)
+            let group = NSCollectionLayoutGroup.horizontal(layoutSize: itemSize, subitems: [item])
+            let layoutSection = NSCollectionLayoutSection(group: group)
+            layoutSection.contentInsets = NSDirectionalEdgeInsets(top: Theme.Space.sm, leading: inset, bottom: Theme.Space.lg, trailing: inset)
+            return layoutSection
+
+        case .message(let message):
+            let height: CGFloat
+            if case .loadMore = message { height = 52 } else { height = 150 }
+            let itemSize = NSCollectionLayoutSize(widthDimension: .fractionalWidth(1.0), heightDimension: .absolute(height))
+            let item = NSCollectionLayoutItem(layoutSize: itemSize)
+            let group = NSCollectionLayoutGroup.horizontal(layoutSize: itemSize, subitems: [item])
+            let layoutSection = NSCollectionLayoutSection(group: group)
+            layoutSection.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: inset, bottom: Theme.Space.lg, trailing: inset)
+            return layoutSection
+
+        case .hotTrends, .suggestions:
             let itemSize = NSCollectionLayoutSize(
                 widthDimension: .fractionalWidth(1.0),
                 heightDimension: .estimated(50)
@@ -273,7 +434,9 @@ final class SearchViewController: UIViewController {
                 bottom: Theme.Space.xxl,
                 trailing: inset
             )
-            layoutSection.boundarySupplementaryItems = [makeHeaderItem(height: 34)]
+            if case .hotTrends = section {
+                layoutSection.boundarySupplementaryItems = [makeHeaderItem(height: 34)]
+            }
             return layoutSection
 
         case .results(let data, let isSingleScope):
@@ -381,55 +544,205 @@ final class SearchViewController: UIViewController {
 
     // MARK: - Section Data Builder
 
-    private var visibleRecentSearches: [String] {
-        store.recentSearches.filter { !dismissedRecentWords.contains($0) }
-    }
-
     private func rebuildSections() {
         let trimmed = currentQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         var built: [SearchSection] = []
 
         if trimmed.isEmpty {
-            let recents = visibleRecentSearches
-            if !recents.isEmpty {
-                built.append(.recent(recents))
+            if !store.recentSearches.isEmpty {
+                built.append(.recent(store.recentSearches))
             }
-            built.append(.hotTrends(buildHotTrends()))
+            built.append(contentsOf: hotSections())
+        } else if trimmed == submittedQuery {
+            if isSearching {
+                built.append(.message(.loading))
+            } else if let searchError {
+                built.append(.message(Self.failure(searchError, source: nil)))
+            } else if results.isEmpty, aiAnswer.isEmpty {
+                built.append(.message(.empty("没有找到「\(trimmed)」相关内容")))
+            }
+            if !isSearching, !aiAnswer.isEmpty, let mode = target.mode {
+                built.append(.aiAnswer(aiAnswer, mode: mode))
+            }
+            for data in results {
+                built.append(.results(data, isSingleScope: target != .all))
+                if data.items.isEmpty, !data.errorMessage.isEmpty {
+                    built.append(.message(.failed(
+                        text: data.errorMessage, action: Self.action(forCode: data.errorCode), source: data.source
+                    )))
+                } else if target != .all, !usesAISearch, !data.nextCursor.isEmpty {
+                    built.append(.message(loadingMoreId == data.id ? .loading : .loadMore(sectionId: data.id)))
+                }
+            }
         } else {
-            let targetMode: ModeID? = isCurrentModeOnly ? store.activeMode : nil
-            let matched = store.repository.search(query: trimmed, mode: targetMode)
-            for item in matched {
-                built.append(.results(item, isSingleScope: isCurrentModeOnly))
-            }
+            built.append(.suggestions([trimmed] + suggestions.filter { $0 != trimmed }))
         }
 
         sections = built
         collectionView.reloadData()
     }
 
-    private func buildHotTrends() -> [HotTrendItem] {
-        let active = store.activeMode
-        if isCurrentModeOnly {
-            let keywords = store.repository.hotKeywords(for: active)
-            return keywords.enumerated().map { idx, keyword in
-                HotTrendItem(rank: idx + 1, keyword: keyword, platformLabel: active.label, mode: active)
+    /// One platform: its whole hot list, or a note that it has none. 全部: each platform's top few.
+    private func hotSections() -> [SearchSection] {
+        func items(_ mode: ModeID, limit: Int) -> [HotTrendItem] {
+            (hotByMode[mode] ?? []).prefix(limit).enumerated().map { HotTrendItem(rank: $0 + 1, keyword: $1, mode: mode) }
+        }
+        switch target {
+        case .platform(let mode):
+            let list = items(mode, limit: .max)
+            if !list.isEmpty { return [.hotTrends(mode: mode, items: list, isPreview: false)] }
+            if hotLoading.contains(mode) || usesAISearch { return [] }
+            return [.message(.empty("\(mode.label)没有热搜榜，直接输入关键词搜索"))]
+        case .all:
+            return platformModes.filter(hasHotSearch).compactMap { mode in
+                let list = items(mode, limit: Self.previewCount)
+                return list.isEmpty ? nil : .hotTrends(mode: mode, items: list, isPreview: true)
             }
         }
-        let curatedCross: [(String, ModeID)] = [
-            ("乐山跷脚牛肉", .douyin),
-            ("我只是个开乐坊的", .hongguo),
-            ("4K 航拍纪录片", .bili),
-            ("人生切割术 第二季", .renren),
-            ("十日终焉", .fanqie),
-            ("长安十二时辰 精讲", .ximalaya),
-        ]
-        return curatedCross.enumerated().map { idx, pair in
-            HotTrendItem(
-                rank: idx + 1,
-                keyword: pair.0,
-                platformLabel: pair.1.label,
-                mode: pair.1
-            )
+    }
+
+    private static func action(forCode code: String) -> CoreErrorAction {
+        switch code {
+        case "need_login": return .login
+        case "need_proxy": return .proxy
+        case "need_companion": return .companion
+        default: return .retry
+        }
+    }
+
+    private static func failure(_ error: any Error, source: ModeID?) -> SearchMessage {
+        if case .server(_, let detail)? = error as? CoreClientError {
+            return .failed(text: detail.message, action: detail.action, source: source)
+        }
+        return .failed(text: error.localizedDescription, action: .retry, source: source)
+    }
+
+    /// Each platform's hot keywords, and the recent queries, from GET /api/v1/search/suggest with q="";
+    /// a platform loads once per screen, all of them in parallel.
+    private func loadHot(for modes: [ModeID]) {
+        let wanted = modes.filter { hotByMode[$0] == nil && !hotLoading.contains($0) }
+        guard !wanted.isEmpty else { return }
+        hotLoading.formUnion(wanted)
+        for mode in wanted {
+            Task { [weak self] in
+                guard let self else { return }
+                var hot: [String] = []
+                if self.store.usesMockData {
+                    hot = (try? await self.store.media().hotKeywords(for: mode)) ?? []
+                } else if let reply = try? await self.store.client().suggest(query: "", mode: CoreModeID(mode)) {
+                    hot = reply.hot
+                    self.store.updateRecentSearches(reply.recent)
+                }
+                self.hotLoading.remove(mode)
+                self.hotByMode[mode] = hot
+                if self.currentQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    self.rebuildSections()
+                }
+            }
+        }
+    }
+
+    /// Live completions while typing, 250 ms after the last keystroke.
+    private func scheduleSuggestions(for query: String) {
+        suggestTask?.cancel()
+        suggestions = []
+        guard !query.isEmpty, !store.usesMockData, !usesAISearch else { return }
+        let mode = target.mode ?? store.activeMode
+        suggestTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled, let self,
+                  let reply = try? await self.store.client().suggest(query: query, mode: CoreModeID(mode)),
+                  !Task.isCancelled,
+                  self.currentQuery.trimmingCharacters(in: .whitespacesAndNewlines) == query else { return }
+            self.suggestions = reply.suggestions
+            self.rebuildSections()
+        }
+    }
+
+    /// Searches the chosen platform, or every one (GET /api/v1/search); a newer query or target cancels it.
+    private func submitSearch(_ query: String) {
+        searchTask?.cancel()
+        suggestTask?.cancel()
+        submittedQuery = query
+        results = []
+        aiAnswer = ""
+        searchError = nil
+        loadingMoreId = nil
+        guard !query.isEmpty else {
+            isSearching = false
+            rebuildSections()
+            return
+        }
+        isSearching = true
+        let mode = target.mode
+        let asksAI = usesAISearch
+        if !asksAI {
+            store.addRecentSearch(query)
+        }
+        searchTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                if asksAI, let mode {
+                    let found = try await self.store.aiSearch(prompt: query, in: mode)
+                    guard !Task.isCancelled else { return }
+                    self.aiAnswer = found.answer
+                    self.results = found.section.items.isEmpty ? [] : [found.section]
+                } else {
+                    let sections = try await self.store.media().search(query: query, mode: mode, cursor: "")
+                    guard !Task.isCancelled else { return }
+                    self.results = sections
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.searchError = error
+            }
+            self.isSearching = false
+            self.rebuildSections()
+        }
+        rebuildSections()
+    }
+
+    /// The next page of one platform's results, in single-platform scope.
+    private func loadMore(sectionId: String) {
+        guard loadingMoreId == nil, let index = results.firstIndex(where: { $0.id == sectionId }) else { return }
+        let section = results[index]
+        let query = submittedQuery
+        loadingMoreId = sectionId
+        rebuildSections()
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let page = try await self.store.media().search(query: query, mode: section.source, cursor: section.nextCursor)
+                guard query == self.submittedQuery, let current = self.results.firstIndex(where: { $0.id == sectionId }) else { return }
+                let more = page.first { $0.source == section.source }
+                let seen = Set(self.results[current].items.map(\.id))
+                let old = self.results[current]
+                self.results[current] = SearchSectionData(
+                    id: old.id, source: old.source, title: old.title,
+                    items: old.items + (more?.items ?? []).filter { !seen.contains($0.id) },
+                    errorMessage: "", errorCode: "", nextCursor: more?.nextCursor ?? ""
+                )
+            } catch {
+                ToastPresenter.show("加载更多失败：\(error.localizedDescription)", in: self)
+            }
+            self.loadingMoreId = nil
+            self.rebuildSections()
+        }
+    }
+
+    private func performMessageAction(_ message: SearchMessage) {
+        switch message {
+        case .loadMore(let sectionId):
+            loadMore(sectionId: sectionId)
+        case .failed(_, let action, let source):
+            switch action {
+            case .login: router.openAccounts(highlighting: source ?? target.mode ?? store.activeMode, from: self)
+            case .proxy: router.openAccounts(highlighting: nil, from: self)
+            case .companion: router.openCompanion(from: self)
+            default: submitSearch(submittedQuery)
+            }
+        case .empty, .loading:
+            break
         }
     }
 
@@ -438,11 +751,11 @@ final class SearchViewController: UIViewController {
         searchTextField.text = keyword
         clearButton.isHidden = keyword.isEmpty
         if commitRecent {
-            dismissedRecentWords.remove(keyword)
-            store.addRecentSearch(keyword)
             searchTextField.resignFirstResponder()
+            submitSearch(keyword)
+        } else {
+            rebuildSections()
         }
-        rebuildSections()
     }
 
     // MARK: - Actions & Observers
@@ -450,21 +763,44 @@ final class SearchViewController: UIViewController {
     @objc private func handleTextChanged() {
         currentQuery = searchTextField.text ?? ""
         clearButton.isHidden = currentQuery.isEmpty
+        let trimmed = currentQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed != submittedQuery {
+            searchTask?.cancel()
+            isSearching = false
+        }
+        scheduleSuggestions(for: trimmed)
         rebuildSections()
     }
 
     @objc private func didTapClear() {
+        searchTask?.cancel()
+        submittedQuery = ""
         applyQuery("", commitRecent: false)
     }
 
-    @objc private func handleScopeChanged() {
-        isCurrentModeOnly = scopeControl.selectedSegmentIndex == 1
-        rebuildSections()
+    @objc private func handleAIScopeChanged() {
+        usesAISearch = aiControl.selectedSegmentIndex == 1
+        updateTargetControls()
+        if !submittedQuery.isEmpty {
+            submitSearch(submittedQuery)
+        } else {
+            rebuildSections()
+        }
     }
 
+    /// Switching platform in the app points an unfinished search at the new platform; 全部 stays.
     @objc private func handleModeDidChange() {
-        updateScopeTitles()
         updateSearchPillChrome(focused: searchTextField.isFirstResponder)
+        guard target != .all else { return }
+        selectTarget(.platform(store.activeMode), search: target.mode != store.activeMode)
+    }
+
+    /// Hiding a platform or installing a plugin changes the chips, and may add or drop AI 找片.
+    @objc private func handleSettingsDidChange() {
+        let chips = platformStack.arrangedSubviews.count
+        let hadAI = !aiControl.isHidden
+        guard chips != platformModes.count + 1 || hadAI != offersAISearch(target) else { return }
+        updateTargetControls()
         rebuildSections()
     }
 
@@ -517,12 +853,45 @@ extension SearchViewController: UICollectionViewDataSource, UICollectionViewDele
             cell.configure(word: word) { [weak self] in
                 guard let self else { return }
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                self.dismissedRecentWords.insert(word)
+                self.store.removeRecentSearch(word)
                 self.rebuildSections()
             }
             return cell
 
-        case .hotTrends(let trends):
+        case .suggestions(let words):
+            guard let cell = collectionView.dequeueReusableCell(
+                withReuseIdentifier: HotTrendRowCell.reuseId,
+                for: indexPath
+            ) as? HotTrendRowCell else { return UICollectionViewCell() }
+            cell.configure(
+                rank: 0,
+                keyword: words[indexPath.item],
+                platformLabel: indexPath.item == 0 ? "搜索" : "",
+                accent: Theme.accent(for: target.mode ?? store.activeMode),
+                isFirst: indexPath.item == 0,
+                isLast: indexPath.item == words.count - 1
+            )
+            return cell
+
+        case .aiAnswer(let answer, let mode):
+            guard let cell = collectionView.dequeueReusableCell(
+                withReuseIdentifier: SearchAIAnswerCell.reuseId,
+                for: indexPath
+            ) as? SearchAIAnswerCell else { return UICollectionViewCell() }
+            cell.configure(answer: answer, mode: mode)
+            return cell
+
+        case .message(let message):
+            guard let cell = collectionView.dequeueReusableCell(
+                withReuseIdentifier: SearchMessageCell.reuseId,
+                for: indexPath
+            ) as? SearchMessageCell else { return UICollectionViewCell() }
+            cell.configure(message: message, accent: Theme.accent(for: target.mode ?? store.activeMode)) { [weak self] in
+                self?.performMessageAction(message)
+            }
+            return cell
+
+        case .hotTrends(let mode, let trends, _):
             guard let cell = collectionView.dequeueReusableCell(
                 withReuseIdentifier: HotTrendRowCell.reuseId,
                 for: indexPath
@@ -531,8 +900,8 @@ extension SearchViewController: UICollectionViewDataSource, UICollectionViewDele
             cell.configure(
                 rank: item.rank,
                 keyword: item.keyword,
-                platformLabel: item.platformLabel,
-                accent: Theme.accent(for: store.activeMode),
+                platformLabel: "",
+                accent: Theme.accent(for: mode),
                 isFirst: indexPath.item == 0,
                 isLast: indexPath.item == trends.count - 1
             )
@@ -623,20 +992,24 @@ extension SearchViewController: UICollectionViewDataSource, UICollectionViewDele
                 accent: Theme.textSecondary
             ) { [weak self] in
                 guard let self else { return }
-                self.store.clearRecentSearches()
-                self.dismissedRecentWords.removeAll()
+                self.store.removeRecentSearch("")
                 self.rebuildSections()
             }
             return header
 
-        case .hotTrends:
+        case .hotTrends(let mode, _, let isPreview):
             guard let header = collectionView.dequeueReusableSupplementaryView(
                 ofKind: kind,
                 withReuseIdentifier: ShelfSectionHeaderView.reuseId,
                 for: indexPath
             ) as? ShelfSectionHeaderView else { return UICollectionReusableView() }
-            let subtitle = isCurrentModeOnly ? store.activeMode.label : "全平台实时热搜"
-            header.configure(title: "热搜趋势", subtitle: subtitle)
+            if isPreview {
+                header.configure(title: "\(mode.label)热搜", actionTitle: "查看全部", accent: Theme.accent(for: mode)) { [weak self] in
+                    self?.selectTarget(.platform(mode))
+                }
+            } else {
+                header.configure(title: "热搜榜", subtitle: mode.label)
+            }
             return header
 
         case .results(let data, _):
@@ -647,6 +1020,9 @@ extension SearchViewController: UICollectionViewDataSource, UICollectionViewDele
             ) as? SearchPlatformHeaderView else { return UICollectionReusableView() }
             header.configure(source: data.source, title: data.title, count: data.items.count)
             return header
+
+        case .suggestions, .message, .aiAnswer:
+            return UICollectionReusableView()
         }
     }
 
@@ -657,20 +1033,22 @@ extension SearchViewController: UICollectionViewDataSource, UICollectionViewDele
             guard words.indices.contains(indexPath.item) else { return }
             applyQuery(words[indexPath.item], commitRecent: true)
 
-        case .hotTrends(let trends):
+        case .hotTrends(let mode, let trends, _):
             guard trends.indices.contains(indexPath.item) else { return }
+            selectTarget(.platform(mode), search: false)
             applyQuery(trends[indexPath.item].keyword, commitRecent: true)
+
+        case .suggestions(let words):
+            guard words.indices.contains(indexPath.item) else { return }
+            applyQuery(words[indexPath.item], commitRecent: true)
 
         case .results(let data, _):
             guard data.items.indices.contains(indexPath.item) else { return }
-            let card = data.items[indexPath.item]
-            let trimmed = currentQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                dismissedRecentWords.remove(trimmed)
-                store.addRecentSearch(trimmed)
-            }
             searchTextField.resignFirstResponder()
-            router.openCard(card, playlist: data.items, from: self)
+            router.openCard(data.items[indexPath.item], playlist: data.items, from: self)
+
+        case .message, .aiAnswer:
+            break
         }
     }
 
@@ -697,9 +1075,16 @@ extension SearchViewController: UICollectionViewDataSource, UICollectionViewDele
                 title: collected ? "移出收藏" : "加入收藏",
                 image: UIImage(systemName: collected ? "bookmark.slash" : "bookmark")
             ) { [weak self] _ in
-                guard let self else { return }
-                let nowCollected = self.store.toggleCollection(card)
-                ToastPresenter.show(nowCollected ? "已加入收藏「\(card.title)」" : "已移出收藏", in: self)
+                Task { [weak self] in
+                    do {
+                        try await self?.store.setCollectedRemotely(!collected, card: card)
+                        guard let self else { return }
+                        ToastPresenter.show(collected ? "已移出收藏" : "已加入收藏「\(card.title)」", in: self)
+                    } catch {
+                        guard let self else { return }
+                        ToastPresenter.show("操作失败：\(error.localizedDescription)", in: self)
+                    }
+                }
             }
             let creator = UIAction(
                 title: "查看创作者 · \(card.author)",
@@ -867,8 +1252,10 @@ private final class HotTrendRowCell: UICollectionViewCell {
         }
     }
 
+    /// `rank` 0 shows no number; an empty `platformLabel` hides the badge.
     func configure(rank: Int, keyword: String, platformLabel: String, accent: UIColor, isFirst: Bool, isLast: Bool) {
-        rankLabel.text = "\(rank)"
+        rankLabel.text = rank > 0 ? "\(rank)" : ""
+        platformBadge.isHidden = platformLabel.isEmpty
         if rank <= 3 {
             rankLabel.textColor = accent
             rankLabel.font = Theme.Font.tabularMeta(size: 16, weight: .bold)
@@ -949,5 +1336,81 @@ private final class SearchPlatformHeaderView: UICollectionReusableView {
             fill: Theme.surfaceElevated,
             ink: Theme.textSecondary
         )
+    }
+}
+
+/// Searching, nothing found, a platform's error with its fix (登录, 代理, 伴侣, 重试), or 加载更多.
+@MainActor
+private final class SearchMessageCell: UICollectionViewCell {
+    static let reuseId = "SearchMessageCell"
+
+    private let spinner = UIActivityIndicatorView(style: .medium)
+    private let messageLabel = UILabel()
+    private let actionButton = UIButton(type: .system)
+    private var onAction: (() -> Void)?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        messageLabel.font = .systemFont(ofSize: 14, weight: .medium)
+        messageLabel.textColor = Theme.textSecondary
+        messageLabel.textAlignment = .center
+        messageLabel.numberOfLines = 3
+
+        var config = UIButton.Configuration.tinted()
+        config.cornerStyle = .capsule
+        actionButton.configuration = config
+        actionButton.addTarget(self, action: #selector(didTapAction), for: .touchUpInside)
+
+        let stack = UIStackView(arrangedSubviews: [spinner, messageLabel, actionButton])
+        stack.axis = .vertical
+        stack.alignment = .center
+        stack.spacing = 10
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        contentView.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.centerXAnchor.constraint(equalTo: contentView.centerXAnchor),
+            stack.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
+            stack.leadingAnchor.constraint(greaterThanOrEqualTo: contentView.leadingAnchor, constant: 12),
+            stack.trailingAnchor.constraint(lessThanOrEqualTo: contentView.trailingAnchor, constant: -12),
+        ])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func configure(message: SearchViewController.SearchMessage, accent: UIColor, onAction: @escaping () -> Void) {
+        self.onAction = onAction
+        var text = ""
+        var actionTitle: String?
+        var spinning = false
+        switch message {
+        case .loading:
+            spinning = true
+        case .empty(let value):
+            text = value
+        case .failed(let value, let action, let source):
+            text = source.map { "\($0.label)：\(value)" } ?? value
+            switch action {
+            case .login: actionTitle = "去登录"
+            case .proxy: actionTitle = "配置代理"
+            case .companion: actionTitle = "连接伴侣"
+            default: actionTitle = "重试"
+            }
+        case .loadMore:
+            actionTitle = "加载更多"
+        }
+        spinner.isHidden = !spinning
+        if spinning { spinner.startAnimating() } else { spinner.stopAnimating() }
+        messageLabel.text = text
+        messageLabel.isHidden = text.isEmpty
+        actionButton.isHidden = actionTitle == nil
+        actionButton.configuration?.title = actionTitle
+        actionButton.configuration?.baseForegroundColor = accent
+        actionButton.configuration?.baseBackgroundColor = accent
+    }
+
+    @objc private func didTapAction() {
+        onAction?()
     }
 }

@@ -10,6 +10,33 @@
     "appliedSnapshot": true,
     "lastSyncAt": "2026-12-02T10:00:00Z"
   },
+  "aiSearchResponse": {
+    "answer": "推荐《三体》",
+    "items": [
+      {
+        "source": "bili",
+        "id": "BV1xx411c7mD",
+        "title": "标题",
+        "subtitle": "副标题或更新时间",
+        "author": "UP主/导演",
+        "authorId": "12345",
+        "cover": "https://example.com/cover.jpg",
+        "coverFormat": "auto",
+        "aspect": "16:9",
+        "badge": "4K · 12集全",
+        "score": "9.2",
+        "durationSec": 620,
+        "progressSec": 145,
+        "episode": 2,
+        "totalEpisodes": 12,
+        "ref": 0,
+        "isLive": false,
+        "isVertical": false,
+        "watchedAt": "2026-12-03T18:00:00Z",
+        "extra": {}
+      }
+    ]
+  },
   "authStatus": {
     "modes": {
       "bili": {
@@ -67,7 +94,19 @@
         "text": "不错",
         "timeText": "刚刚",
         "likeCount": 3,
-        "replyCount": 1
+        "replyCount": 1,
+        "images": [
+          "https://example.com/comment.jpg"
+        ],
+        "replies": [
+          {
+            "author": "作者",
+            "text": "",
+            "images": [
+              "https://example.com/reply.jpg"
+            ]
+          }
+        ]
       }
     ],
     "nextCursor": "p2",
@@ -222,6 +261,73 @@
         "url": ""
       }
     ]
+  },
+  "dynamicDetail": {
+    "postBody": {
+      "title": "图文标题",
+      "blocks": [
+        {
+          "kind": "heading",
+          "runs": [
+            {
+              "text": "第一节"
+            }
+          ]
+        },
+        {
+          "kind": "image",
+          "ratio": 1.5
+        },
+        {
+          "kind": "quote",
+          "runs": [
+            {
+              "text": "来源",
+              "url": "https://example.com/"
+            }
+          ]
+        }
+      ],
+      "images": [
+        "https://example.com/post.jpg"
+      ]
+    },
+    "card": {
+      "source": "bili",
+      "id": "dyn:202",
+      "title": "图文标题",
+      "subtitle": "",
+      "author": "",
+      "authorId": "",
+      "cover": "",
+      "coverFormat": "",
+      "aspect": "",
+      "badge": "",
+      "score": "",
+      "durationSec": 0,
+      "progressSec": 0,
+      "episode": 0,
+      "totalEpisodes": 0,
+      "ref": 0,
+      "isLive": false,
+      "isVertical": false,
+      "watchedAt": null,
+      "extra": null
+    },
+    "description": "",
+    "tags": null,
+    "year": "",
+    "area": "",
+    "actors": null,
+    "routes": null,
+    "resumeRouteId": "",
+    "resumeEpisodeIndex": 0,
+    "resumePositionSec": 0,
+    "related": null,
+    "canCollect": false,
+    "collected": false,
+    "canFollow": false,
+    "followed": false
   },
   "errorBody": {
     "error": {
@@ -451,6 +557,14 @@
     ],
     "episodes": [],
     "currentEpisodeIndex": 0,
+    "chapters": [
+      {
+        "title": "正文",
+        "startSec": 15,
+        "endSec": 90,
+        "cover": "https://example.com/chapter.jpg"
+      }
+    ],
     "subtitles": [
       {
         "id": "zh-en",
@@ -478,6 +592,39 @@
       "commentCount": 56
     },
     "nextCard": null
+  },
+  "pluginMarketResponse": {
+    "plugins": [
+      {
+        "id": "dongpian",
+        "label": "懂片帝",
+        "description": "聚合影视与 AI 找片",
+        "author": "MyDouyin Official",
+        "version": "0.2.0",
+        "installedVersion": "0.1.0",
+        "state": "update_available",
+        "group": "vod_drama",
+        "accentColor": "#6366F1",
+        "capabilities": [
+          "search",
+          "ai_search"
+        ],
+        "tags": [
+          "官方精选"
+        ],
+        "official": true,
+        "iconUrl": "/api/v1/modes/dongpian/icon"
+      },
+      {
+        "id": "radio",
+        "label": "网络电台",
+        "description": "",
+        "version": "0.1.0",
+        "state": "not_installed",
+        "capabilities": [],
+        "tags": []
+      }
+    ]
   },
   "progressReport": {
     "sessionId": "sess-1",

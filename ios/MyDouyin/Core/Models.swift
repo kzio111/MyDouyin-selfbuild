@@ -222,7 +222,7 @@ struct ChannelTab: Hashable, Sendable {
     let kind: ChannelKind
 }
 
-enum ArtworkMood: String, Hashable, Sendable {
+enum ArtworkMood: String, CaseIterable, Hashable, Sendable {
     case crimsonGold
     case midnightCyan
     case obsidianEmber
@@ -274,6 +274,13 @@ struct MediaCard: Hashable, Sendable {
     let artworkMood: ArtworkMood
     let artworkMonogram: String
     let coverURL: URL?
+    /// The core's episode reference (hub history key); 0 when the card has none.
+    var ref: Int64 = 0
+    /// The core's per-card extras (siteKey, series ids…), sent back on detail and play.
+    var extra: [String: JSONValue] = [:]
+    var authorAvatarURL: URL? = nil
+    /// The core's mode id, which a plugin mode has outside `ModeID`.
+    var rawSourceID: String? = nil
 
     var progressFraction: CGFloat {
         guard durationSec > 0, progressSec > 0 else { return 0 }
@@ -291,9 +298,50 @@ struct MediaCard: Hashable, Sendable {
         return String(format: "%02d:%02d", m, s)
     }
 
-    var opensDirectlyInPlayer: Bool {
-        source == .douyin || source == .tiktok || source == .live
+    /// Where a tap on the card goes. Anything playable plays at once; the detail page is reached
+    /// from its long-press menu, and episodes and seasons are picked inside the player.
+    var destination: CardDestination {
+        let kind = extra["kind"]?.stringValue
+        if kind == "user" || id.hasPrefix("user:") { return .creator }
+        // A Bilibili post has no stream; only the detail page shows it.
+        if kind == "dynamic" || id.hasPrefix("dyn:") { return .post }
+        if extra["reservationOnly"]?.boolValue == true { return .upcoming }
+        return .player(player)
     }
+
+    var player: PlayerKind {
+        switch source {
+        case .douyin, .tiktok: return .shortFeed
+        case .hongguo: return .dramaBinge
+        case .fanqie: return .reader
+        case .ximalaya: return .audio
+        case .bili, .youtube, .renren, .tvbox, .dongpian, .live: return .longPlayer
+        }
+    }
+
+    /// The creator a user card stands for.
+    var creatorId: String {
+        authorId.isEmpty && id.hasPrefix("user:") ? String(id.dropFirst(5)) : authorId
+    }
+
+    /// The episode to open at when nobody picked one: the card's own (history keeps it); nil for a
+    /// series the core's detail must name the resume episode of; 0 for a single video.
+    var startEpisodeIndex: Int? {
+        if episode > 0 { return episode - 1 }
+        return totalEpisodes > 1 ? nil : 0
+    }
+}
+
+enum CardDestination: Equatable {
+    case player(PlayerKind)
+    case creator
+    case post
+    /// A drama announced but not out: nothing to play yet.
+    case upcoming
+}
+
+enum PlayerKind: Equatable {
+    case shortFeed, dramaBinge, longPlayer, reader, audio
 }
 
 struct MediaShelf: Hashable, Sendable {
@@ -343,6 +391,11 @@ struct SeasonItem: Hashable, Sendable {
     let mood: ArtworkMood
     let monogram: String
     let episodes: [EpisodeItem]
+    /// Upstream series id when backed by the live Go core; empty for bundled sample data.
+    var seriesId: String = ""
+    var coverURL: URL? = nil
+    var isUpcoming: Bool = false
+    var statusText: String = ""
 }
 
 struct CastMember: Hashable, Sendable {
@@ -375,6 +428,37 @@ struct MediaDetailData: Hashable, Sendable {
     let followed: Bool
     let related: [MediaCard]
     let comments: [CommentItem]
+
+    /// The card that plays `season`: this detail's own when the season is the one it describes.
+    func card(for season: SeasonItem) -> MediaCard {
+        guard !season.seriesId.isEmpty, season.seriesId != card.id else { return card }
+        return MediaCard(
+            id: season.seriesId,
+            source: card.source,
+            title: season.title.isEmpty ? card.title : season.title,
+            subtitle: season.statusText,
+            author: card.author,
+            authorId: card.authorId,
+            aspect: card.aspect,
+            badge: season.label,
+            categoryTag: card.categoryTag,
+            score: season.score.isEmpty ? card.score : season.score,
+            durationSec: card.durationSec,
+            progressSec: 0,
+            episode: 1,
+            totalEpisodes: max(season.episodeCount, 1),
+            isLive: false,
+            isVertical: card.isVertical,
+            viewerCountText: "",
+            likeCountText: "",
+            commentCountText: "",
+            publishedText: "",
+            artworkMood: season.mood,
+            artworkMonogram: season.monogram,
+            coverURL: season.coverURL ?? card.coverURL,
+            rawSourceID: card.rawSourceID
+        )
+    }
 }
 
 struct CreatorProfile: Hashable, Sendable {
@@ -409,8 +493,11 @@ struct CommentItem: Hashable, Sendable {
     var likeCount: Int
     var liked: Bool
     let isPinned: Bool
-    let replies: [CommentReplyItem]
+    var replies: [CommentReplyItem]
     let avatarMood: ArtworkMood
+    var avatarURL: URL? = nil
+    var imageURLs: [URL] = []
+    var replyCount: Int = 0
 }
 
 struct ReadChapterData: Hashable, Sendable {
@@ -423,6 +510,14 @@ struct ReadChapterData: Hashable, Sendable {
     let wordCount: Int
     let paragraphs: [String]
     let tocTitles: [String]
+    var itemId: String = ""
+    var prevItemId: String = ""
+    var nextItemId: String = ""
+    /// The paragraph to scroll to when the chapter opens.
+    var resumeParagraph: Int = 0
+    /// A paid chapter the core could not read; `notice` says why.
+    var locked: Bool = false
+    var notice: String = ""
 }
 
 struct AudioTrackState: Hashable, Sendable {
@@ -449,6 +544,10 @@ struct SearchSectionData: Hashable, Sendable {
     let source: ModeID
     let title: String
     let items: [MediaCard]
+    /// Why this mode's search failed; empty when it did not.
+    var errorMessage: String = ""
+    var errorCode: String = ""
+    var nextCursor: String = ""
 }
 
 struct TvboxSourceItem: Hashable, Sendable {
@@ -469,6 +568,178 @@ struct CompanionDevice: Hashable, Sendable {
     let active: Bool
     let capabilities: [String]
     let lastSyncText: String
+}
+
+// MARK: - Core-backed paging, MyTV, playback and companion
+
+struct FilterOptionItem: Hashable, Sendable {
+    let value: String
+    let label: String
+}
+
+struct FilterGroupItem: Hashable, Sendable {
+    let key: String
+    let label: String
+    let options: [FilterOptionItem]
+}
+
+struct PagedFeedResult: Hashable, Sendable {
+    let snapshot: FeedSnapshot
+    let filters: [FilterGroupItem]
+    let nextCursor: String
+    let hasMore: Bool
+}
+
+struct PagedCommentResult: Hashable, Sendable {
+    let items: [CommentItem]
+    let nextCursor: String
+    let hasMore: Bool
+    var canPost: Bool = false
+}
+
+struct LiveChannelItem: Hashable, Sendable {
+    let id: String
+    let name: String
+    let logoURL: URL?
+    let streamURLs: [String]
+}
+
+struct LiveGroupItem: Hashable, Sendable {
+    let name: String
+    let channels: [LiveChannelItem]
+}
+
+struct DiskEntryItem: Hashable, Sendable {
+    /// A playable MyTV id (`remote:<disk>` + path).
+    let id: String
+    let name: String
+    let path: String
+    let isDirectory: Bool
+    let isVideo: Bool
+    let sizeBytes: Int64
+    let coverURL: URL?
+}
+
+enum PlayStreamKind: String, Hashable, Sendable {
+    case hls
+    case dash
+    case progressive
+}
+
+struct PlayOptionItem: Hashable, Sendable {
+    let id: String
+    let label: String
+    let active: Bool
+}
+
+struct SubtitleTrackItem: Hashable, Sendable {
+    let id: String
+    let label: String
+    let language: String
+    /// Carries the core token, so a player can fetch it without headers.
+    let url: URL?
+    let isSRT: Bool
+    let bilingual: Bool
+}
+
+struct ChapterMarkerItem: Hashable, Sendable {
+    let title: String
+    let startSec: Int
+    let endSec: Int
+}
+
+struct DanmakuSourceInfo: Hashable, Sendable {
+    let supported: Bool
+    let isLive: Bool
+    /// For `CoreClient.danmaku(endpoint:segment:)`.
+    let endpoint: String
+    /// For `CoreClient.danmakuWebSocket(wsEndpoint:)`.
+    let wsEndpoint: String
+}
+
+struct PlayActionState: Hashable, Sendable {
+    var canLike: Bool
+    var liked: Bool
+    var canCollect: Bool
+    var collected: Bool
+    var canFollow: Bool
+    var followed: Bool
+    var likeCount: Int
+    var commentCount: Int
+}
+
+/// What POST /api/v1/play/interact does to a card; the raw value is the core's `action`.
+enum PlayAction: String, Codable, Sendable, CaseIterable {
+    case like, collect, follow, coin, triple, dislike
+
+    /// The `on` sent to the core: toggles flip the current state, one-shot actions are always on.
+    func on(from state: PlayActionState) -> Bool {
+        switch self {
+        case .like: !state.liked
+        case .collect: !state.collected
+        case .follow: !state.followed
+        case .coin, .triple, .dislike: true
+        }
+    }
+
+    /// Whether the core's actions for a card from `source` offer this. B 站 coins and 三连 go
+    /// where its likes go: a video, not a season.
+    func isOffered(by state: PlayActionState, source: ModeID) -> Bool {
+        switch self {
+        case .like: state.canLike
+        case .collect: state.canCollect
+        case .follow: state.canFollow
+        case .coin, .triple: source == .bili && state.canLike
+        case .dislike: source == .douyin
+        }
+    }
+
+    func toast(on: Bool) -> String {
+        switch self {
+        case .like: on ? "已点赞" : "已取消点赞"
+        case .collect: on ? "已加入收藏" : "已移出收藏"
+        case .follow: on ? "已关注" : "已取消关注"
+        case .coin: "已投 1 枚硬币"
+        case .triple: "已一键三连"
+        case .dislike: "将减少此类推荐"
+        }
+    }
+}
+
+struct PlaySessionData: Hashable, Sendable {
+    let sessionId: String
+    let card: MediaCard
+    let authorAvatarURL: URL?
+    let streamURL: URL?
+    let streamKind: PlayStreamKind
+    let headers: [String: String]
+    let audioURL: URL?
+    /// Linear gain toward the loudness target; 1 when the core sent none.
+    let volumeGain: Float
+    let aspectRatio: CGFloat
+    let durationSec: Int
+    let resumePositionSec: Int
+    let skipIntroSec: Int
+    let skipOutroSec: Int
+    let qualities: [PlayOptionItem]
+    let audioQualities: [PlayOptionItem]
+    let routes: [PlayOptionItem]
+    let episodes: [EpisodeItem]
+    let currentEpisodeIndex: Int
+    let chapters: [ChapterMarkerItem]
+    let subtitles: [SubtitleTrackItem]
+    let danmaku: DanmakuSourceInfo
+    var actions: PlayActionState
+    let nextCard: MediaCard?
+}
+
+struct CompanionStatusSnapshot: Hashable, Sendable {
+    let paired: Bool
+    let online: Bool
+    let activePeerId: String
+    let activePeerName: String
+    let capabilities: [String]
+    let devices: [CompanionDevice]
 }
 
 // MARK: - Settings & App Appearance
@@ -538,6 +809,7 @@ struct AppSettings: Hashable, Sendable {
     var preferredQuality: String = "智能"
     var biliAudioTier: String = "无损（跳过杜比）"
     var skipLiveInShortFeed: Bool = false
+    var hideDouyinPicks: Bool = false
     var tiktokRegion: String = "US"
     var overseasProxyURL: String = "http://127.0.0.1:7890"
     var tvboxUseProxy: Bool = false
@@ -546,7 +818,6 @@ struct AppSettings: Hashable, Sendable {
 
     var readerPaperTheme: ReaderPaperTheme = .warmPaper
     var readerFontSize: CGFloat = 18
-    var readerPagedMode: Bool = false
     var readerAutoScrollWPM: Int = 0
 }
 

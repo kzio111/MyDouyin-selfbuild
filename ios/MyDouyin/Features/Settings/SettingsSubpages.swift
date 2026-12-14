@@ -691,7 +691,7 @@ extension PlatformManagementViewController: UITableViewDataSource, UITableViewDe
 
     func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
         if section == 0 { return 1 }
-        return groups[section - 1].modes.count
+        return groups[section - 1].modes.filter(store.isInstalled).count
     }
 
     func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
@@ -710,7 +710,7 @@ extension PlatformManagementViewController: UITableViewDataSource, UITableViewDe
         }
 
         let group = groups[indexPath.section - 1]
-        let mode = group.modes[indexPath.row]
+        let mode = group.modes.filter(store.isInstalled)[indexPath.row]
         let isVisible = !store.settings.hiddenModes.contains(mode)
         let cell = tableView.dequeueReusableCell(withIdentifier: PlatformToggleCell.reuseId, for: indexPath) as! PlatformToggleCell
         cell.configure(mode: mode, isVisible: isVisible) { [weak self] toggleControl in
@@ -821,11 +821,13 @@ final class AccountAndProxyViewController: UIViewController {
 
     private enum Section: Int, CaseIterable {
         case network
+        case douyin
         case accounts
 
         var title: String {
             switch self {
             case .network: return "海外代理与网络"
+            case .douyin: return "抖音"
             case .accounts: return "平台账号状态"
             }
         }
@@ -839,13 +841,26 @@ final class AccountAndProxyViewController: UIViewController {
         case biliAudioTier
     }
 
-    init(store: AppStore) {
+    /// A mode whose login methods open as soon as the page shows (a feed's “去登录”).
+    private var pendingLoginMode: ModeID?
+
+    init(store: AppStore, loginMode: ModeID? = nil) {
         self.store = store
+        self.pendingLoginMode = loginMode
         super.init(nibName: nil, bundle: nil)
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        guard let mode = pendingLoginMode, let row = accountModes.firstIndex(of: mode) else { return }
+        pendingLoginMode = nil
+        let indexPath = IndexPath(row: row, section: Section.accounts.rawValue)
+        tableView.scrollToRow(at: indexPath, at: .middle, animated: false)
+        AuthLoginFlow.presentLoginMethods(for: mode, store: store, from: self, anchor: tableView.cellForRow(at: indexPath))
     }
 
     override func viewDidLoad() {
@@ -905,17 +920,29 @@ final class AccountAndProxyViewController: UIViewController {
             field.clearButtonMode = .whileEditing
         }
         alert.addAction(UIAlertAction(title: "保存", style: .default) { [weak self, weak alert] _ in
-            guard let self else { return }
             let trimmed = (alert?.textFields?.first?.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            self.store.settings.overseasProxyURL = trimmed
-            ToastPresenter.show(trimmed.isEmpty ? "已清空海外代理地址" : "海外代理已更新", in: self)
+            self?.saveProxy(trimmed)
         })
         alert.addAction(UIAlertAction(title: "清空", style: .destructive) { [weak self] _ in
-            self?.store.settings.overseasProxyURL = ""
-            ToastPresenter.show("已清空海外代理地址", in: self)
+            self?.saveProxy("")
         })
         alert.addAction(UIAlertAction(title: "取消", style: .cancel))
         present(alert, animated: true)
+    }
+
+    /// Saves at once so the core's verdict on the URL shows here; a refused URL rolls back.
+    private func saveProxy(_ url: String) {
+        store.settings.overseasProxyURL = url
+        Task { [weak self] in
+            do {
+                try await self?.store.saveSettingsToCore()
+                guard let self else { return }
+                ToastPresenter.show(url.isEmpty ? "已清空海外代理地址" : "海外代理已更新", in: self)
+            } catch {
+                guard let self else { return }
+                ToastPresenter.show("代理地址未保存：\(error.localizedDescription)", in: self)
+            }
+        }
     }
 
     private func presentTikTokRegionPicker(from indexPath: IndexPath) {
@@ -964,13 +991,7 @@ final class AccountAndProxyViewController: UIViewController {
     }
 
     private func presentBiliAudioTierPicker(from indexPath: IndexPath) {
-        let tiers = [
-            "无损（跳过杜比）",
-            "杜比全景声优先",
-            "Hi-Res 无损",
-            "192K 高品质",
-            "128K 省流",
-        ]
+        let tiers = CoreMediaRepository.biliAudioTiers.map(\.label)
         let sheet = UIAlertController(
             title: "B 站默认音质",
             message: "按硬件与耳机能力选择默认音轨策略",
@@ -987,38 +1008,6 @@ final class AccountAndProxyViewController: UIViewController {
         present(sheet, animated: true)
     }
 
-    private func presentAccountActions(for mode: ModeID, at indexPath: IndexPath) {
-        let status = store.modeStatuses[mode] ?? ModeStatusInfo(mode: mode, signedIn: false, accountName: "", proxyReady: true)
-        let proxyNote = mode.needsProxy ? "（需配合海外代理使用）" : ""
-        let sheet = UIAlertController(
-            title: "\(mode.label) 账号",
-            message: "当前状态：\(status.statusLabel)\(proxyNote)",
-            preferredStyle: .actionSheet
-        )
-
-        let toggleTitle = status.signedIn ? "退出当前账号（模拟）" : "模拟快捷登录"
-        let toggleStyle: UIAlertAction.Style = status.signedIn ? .destructive : .default
-        sheet.addAction(UIAlertAction(title: toggleTitle, style: toggleStyle) { [weak self] _ in
-            guard let self else { return }
-            self.store.toggleSignIn(for: mode)
-            let updated = self.store.modeStatuses[mode]?.signedIn == true
-            ToastPresenter.show(updated ? "\(mode.label) 已模拟登录" : "\(mode.label) 已退出登录", in: self)
-        })
-
-        sheet.addAction(UIAlertAction(title: "复制 Cookie / 伴侣导入提示", style: .default) { [weak self] _ in
-            let hint = """
-            [\(mode.label) 账号导入指引]
-            1. 在桌面端 MyDouyin 登录 \(mode.label) 或通过浏览器插件导出 Cookie。
-            2. 在本机「设置 -> 客厅伴侣与同步」点击「立即同步」，端到端加密下发凭证。
-            """
-            UIPasteboard.general.string = hint
-            ToastPresenter.show("已复制 \(mode.label) 导入提示", in: self)
-        })
-
-        sheet.addAction(UIAlertAction(title: "取消", style: .cancel))
-        anchorPopover(sheet, to: indexPath)
-        present(sheet, animated: true)
-    }
 
     private func anchorPopover(_ alert: UIAlertController, to indexPath: IndexPath) {
         guard let popover = alert.popoverPresentationController else { return }
@@ -1047,6 +1036,8 @@ extension AccountAndProxyViewController: UITableViewDataSource, UITableViewDeleg
         switch sec {
         case .network:
             return "代理配置仅作用于海外平台，国内平台始终直连以保证低延迟。"
+        case .douyin:
+            return nil
         case .accounts:
             return "账号凭证仅保存在本机钥匙串或通过局域网客厅伴侣加密同步。"
         }
@@ -1056,6 +1047,7 @@ extension AccountAndProxyViewController: UITableViewDataSource, UITableViewDeleg
         guard let sec = Section(rawValue: section) else { return 0 }
         switch sec {
         case .network: return NetworkRow.allCases.count
+        case .douyin: return 1
         case .accounts: return accountModes.count
         }
     }
@@ -1131,6 +1123,22 @@ extension AccountAndProxyViewController: UITableViewDataSource, UITableViewDeleg
                 return cell
             }
 
+        case .douyin:
+            let cell = tableView.dequeueReusableCell(withIdentifier: SettingsSwitchCell.reuseId, for: indexPath) as! SettingsSwitchCell
+            cell.configure(
+                symbol: "eye.slash",
+                badgeColor: Theme.accent(for: .douyin),
+                title: "隐藏「精选」栏目",
+                subtitle: "抖音顶部频道不再显示精选",
+                isOn: store.settings.hideDouyinPicks
+            ) { [weak self] isOn in
+                guard let self else { return }
+                self.suppressNextReload = true
+                self.store.settings.hideDouyinPicks = isOn
+                self.suppressNextReload = false
+            }
+            return cell
+
         case .accounts:
             let mode = accountModes[indexPath.row]
             let status = store.modeStatuses[mode] ?? ModeStatusInfo(mode: mode, signedIn: false, accountName: "", proxyReady: true)
@@ -1160,8 +1168,13 @@ extension AccountAndProxyViewController: UITableViewDataSource, UITableViewDeleg
                 break
             }
 
+        case .douyin:
+            break
+
         case .accounts:
-            presentAccountActions(for: accountModes[indexPath.row], at: indexPath)
+            AuthLoginFlow.presentAccountActions(
+                for: accountModes[indexPath.row], store: store, from: self, anchor: tableView.cellForRow(at: indexPath)
+            )
         }
     }
 }
