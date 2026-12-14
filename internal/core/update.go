@@ -371,12 +371,12 @@ func (c *Core) checkUpdate(r *http.Request) (any, error) {
 		// our own release: the versioned manifest has a unique URL (never cached stale),
 		// the plain manifest is the fallback.
 		our := map[string]string{}
-		if m, err := releaseGetFrom(ctx, []string{releaseBase, releaseFallback}, "SHA256SUMS-"+latest); err == nil {
+		if m, err := releaseOpen(ctx, "SHA256SUMS-"+latest); err == nil {
 			our = parseSums(m.Body)
 			m.Body.Close()
 		}
 		if our[out.Asset] == "" {
-			if m, err := releaseGet(ctx, "SHA256SUMS"); err == nil {
+			if m, err := releaseOpen(ctx, "SHA256SUMS"); err == nil {
 				our = parseSums(m.Body)
 				m.Body.Close()
 			}
