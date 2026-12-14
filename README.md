@@ -43,7 +43,7 @@
 > **二改说明（非官方版本）**
 >
 > 本仓库是 [margbug01/MyDouyin](https://github.com/margbug01/MyDouyin) 的**修改版**，遵循上游的 **Apache License 2.0**。
-> 具体改动见 [MODIFICATIONS.md](MODIFICATIONS.md)：1080P/720P 优先 H.265、关闭官方自动更新、自建 GitHub Actions 构建与发版流程。
+> 具体改动见 [MODIFICATIONS.md](MODIFICATIONS.md)：1080P/720P 优先 H.265、更新检测走上游镜像而下载走本仓库镜像、自建 GitHub Actions 构建与发版流程。
 > 本项目与上游作者无隶属关系，也未获其背书；使用中遇到的问题请提到本仓库的 Issues。
 >
 > **配套 LSPosed 模块**：[`lsposed-douyin-probe/`](lsposed-douyin-probe/) 是一个独立模块，在 MyDouyin 播放器里叠加显示当前视频的分辨率、码率（Mbps/MB/s）、编码（H.264/H.265）与实测帧率；双击收起、单击切单位。下载见 Releases 里 `probe-` 开头的版本。
