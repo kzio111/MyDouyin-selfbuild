@@ -30,6 +30,7 @@ import dev.margbug.mydouyin.tv.core.CoreException
 import dev.margbug.mydouyin.tv.core.CoreRuntime
 import dev.margbug.mydouyin.tv.core.CoreStart
 import dev.margbug.mydouyin.tv.core.Detail
+import dev.margbug.mydouyin.tv.core.DiagnosticsSnapshot
 import dev.margbug.mydouyin.tv.core.DiskEntry
 import dev.margbug.mydouyin.tv.core.Episode
 import dev.margbug.mydouyin.tv.core.ErrorAction
@@ -225,6 +226,7 @@ const val READER_TOUCH_FONT_MIN = 14
 const val READER_TOUCH_FONT_MAX = 36
 const val READER_TOUCH_FONT_DEFAULT = 18
 
+private const val PREF_HONGGUO_LIST = "hongguoList"
 internal const val PREF_THEME_MODE = "themeMode"
 internal const val PREF_TOUCH_ORIENTATION = "touchOrientation"
 internal const val PREF_TV_PLAYER_CLOCK = "tvPlayerClock"
@@ -749,6 +751,14 @@ class AppViewModel internal constructor(
     private val modePreferences = app.getSharedPreferences("browsing", Context.MODE_PRIVATE)
     private var channelsJob: Job? = null
 
+    var hongguoList by mutableStateOf(modePreferences.getBoolean(PREF_HONGGUO_LIST, false))
+        private set
+
+    fun toggleHongguoLayout() {
+        hongguoList = !hongguoList
+        modePreferences.edit().putBoolean(PREF_HONGGUO_LIST, hongguoList).apply()
+    }
+
     var themeMode by mutableStateOf(loadThemeMode(modePreferences))
         private set
 
@@ -853,8 +863,16 @@ class AppViewModel internal constructor(
     internal var diagnosticsOpen by mutableStateOf(false)
         private set
 
-    fun openDiagnostics() { diagnosticsOpen = true }
+    fun openDiagnostics() {
+        diagnosticsOpen = true
+        refreshRemoteUrl()
+    }
     fun closeDiagnostics() { diagnosticsOpen = false }
+
+    fun publishDiagnosticsSnapshot(snapshot: DiagnosticsSnapshot) {
+        val c = client ?: return
+        viewModelScope.launch { runCatching { c.uploadDiagnosticsSnapshot(snapshot) } }
+    }
 
     internal var settingsCategory by mutableStateOf(SettingsCategory.GENERAL)
     internal var pendingSettingsCategoryFocus by mutableStateOf<SettingsCategory?>(null)
@@ -923,6 +941,7 @@ class AppViewModel internal constructor(
                     core = CoreUi.Ready
                     launch { c.events(onConnected = { viewModelScope.launch { refreshCompanion() } }).collect(::onEvent) }
                     settings = runCatching { c.settings() }.getOrDefault(TvSettings())
+                    bridge?.setLocalT3(settings.tvboxLocalT3)
                     loadModes()
                     val lastModeId = modePreferences.all["lastMode"] as? String
                     selectMode(startupMode(lastModeId, settings.defaultMode, modes, settings.hiddenModes.toSet()))
@@ -1149,6 +1168,10 @@ class AppViewModel internal constructor(
             }
             is CoreEvent.CompanionChanged -> {
                 companion = companion.copy(paired = event.paired, online = event.online, peerName = event.peerName)
+                if (settings.tvboxLocalT3) {
+                    invalidateMode(Mode.TVBOX)
+                    if (mode == Mode.TVBOX && channelId == "sources") refreshSources()
+                }
                 if (page == Page.COMPANION) viewModelScope.launch { refreshCompanion() }
             }
             is CoreEvent.AuthUpdated -> {
@@ -1323,7 +1346,11 @@ class AppViewModel internal constructor(
             Page.HISTORY -> refreshHistory()
             Page.SETTINGS -> {
                 viewModelScope.launch { refreshAuth() }
-                if (update == UpdateUi.Idle) checkUpdate()
+                val readyInstalling = (update as? UpdateUi.Ready)?.installing == true
+                val stale = updateCheckedAtMs > 0L && System.currentTimeMillis() - updateCheckedAtMs >= UPDATE_STALE_MS
+                if (update == UpdateUi.Idle || (stale && update !is UpdateUi.Checking && update !is UpdateUi.Downloading && !readyInstalling)) {
+                    checkUpdate()
+                }
             }
             Page.COMPANION -> viewModelScope.launch { refreshCompanion() }
             Page.SEARCH -> if (search.suggest.hot.isEmpty()) loadSuggest()
@@ -2742,28 +2769,46 @@ class AppViewModel internal constructor(
     var update by mutableStateOf<UpdateUi>(UpdateUi.Idle)
         private set
     private var updateJob: Job? = null
+    private var updateCheckedAtMs: Long = 0L
 
     fun checkUpdate() {
         val c = client ?: return
-        if (update is UpdateUi.Checking || update is UpdateUi.Downloading) return
+        if (update is UpdateUi.Checking || update is UpdateUi.Downloading || (update as? UpdateUi.Ready)?.installing == true) return
         update = UpdateUi.Checking
         updateJob?.cancel()
         updateJob = viewModelScope.launch {
             val res = runCatching { c.checkUpdate(Build.SUPPORTED_ABIS.toList()) }
                 .onFailure { if (it is CancellationException) throw it }
             ensureActive()
+            if (res.isSuccess) updateCheckedAtMs = System.currentTimeMillis()
             update = res.fold(::checked) { UpdateUi.Failed("检查失败：" + errorOf(it).message) }
         }
     }
 
-    /** Downloads the found release's APK, following the core's progress, then opens the installer. */
+    /** Re-checks for the newest release before downloading so updates jump straight to latest. */
     fun downloadUpdate() {
         val c = client ?: return
-        val u = update.release ?: return
+        val prev = update.release ?: return
         if (update is UpdateUi.Downloading) return
-        update = UpdateUi.Downloading(u, 0, 0)
+        update = UpdateUi.Downloading(prev, 0, 0)
         updateJob?.cancel()
         updateJob = viewModelScope.launch {
+            val latest = runCatching { c.checkUpdate(Build.SUPPORTED_ABIS.toList()) }
+                .getOrElse {
+                    if (it is CancellationException) throw it
+                    ensureActive()
+                    update = UpdateUi.Failed("检查失败：" + errorOf(it).message, prev)
+                    return@launch
+                }
+            ensureActive()
+            updateCheckedAtMs = System.currentTimeMillis()
+            val refreshed = checked(latest)
+            if (refreshed !is UpdateUi.Found) {
+                update = refreshed
+                return@launch
+            }
+            val u = refreshed.update
+            update = UpdateUi.Downloading(u, 0, 0)
             var d = runCatching { c.startUpdateDownload(u.asset) }
                 .getOrElse {
                     if (it is CancellationException) throw it
@@ -2875,6 +2920,11 @@ class AppViewModel internal constructor(
 
     private fun applySavedSettings(prev: TvSettings, saved: TvSettings) {
         settings = saved
+        if (prev.tvboxLocalT3 != saved.tvboxLocalT3) {
+            bridge?.setLocalT3(saved.tvboxLocalT3)
+            invalidateMode(Mode.TVBOX)
+            refreshSources()
+        }
         if (prev.hideDouyinPicks != saved.hideDouyinPicks) {
             if (saved.hideDouyinPicks) {
                 feeds.remove(feedKey(Mode.DOUYIN, "picks"))
@@ -3594,6 +3644,8 @@ internal fun modeSupportsQrLogin(mode: Mode, info: ModeInfo? = null): Boolean {
     }
     return true
 }
+
+private const val UPDATE_STALE_MS = 2 * 60 * 1000L
 
 internal enum class ImageTrimAction { NONE, HALF, CLEAR }
 

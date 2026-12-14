@@ -89,7 +89,8 @@ internal enum class WebLoginSite(
             if (separator < 0) return@mapNotNull null
             val name = pair.substring(0, separator).trim()
             val value = pair.substring(separator + 1).trim()
-            if (name.isEmpty() || value.isEmpty()) null else WebAuthCookie(name, value)
+            val localWeb = if (this == DOUYIN && name == "sessionid") true else null
+            if (name.isEmpty() || value.isEmpty()) null else WebAuthCookie(name, value, localWeb)
         }
         return cookies.takeIf { it.any { cookie -> cookie.name in sessionCookies } }
     }
@@ -110,6 +111,17 @@ class NativeReverseBridge(
     private val scope: CoroutineScope,
 ) {
     private val connectivity = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+    @Volatile private var spider: LocalSpider? = null
+
+    @Synchronized fun setLocalT3(enabled: Boolean) {
+        if (enabled && spider == null) spider = LocalSpider(context.applicationContext)
+        if (!enabled) {
+            val old = spider
+            spider = null
+            old?.close()
+        }
+    }
+
     private var lastProxy: String? = null
     private var bridgeJob: Job? = null
     private val proxyCallback = object : ConnectivityManager.NetworkCallback() {
@@ -133,6 +145,7 @@ class NativeReverseBridge(
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             runCatching { connectivity?.unregisterNetworkCallback(proxyCallback) }
         }
+        setLocalT3(false)
         bridgeJob?.cancel()
         Handler(Looper.getMainLooper()).post {
             webView?.destroy()
@@ -154,7 +167,7 @@ class NativeReverseBridge(
             val socket = client.bridgeSocket(object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) { attempt = 0 }
                 override fun onMessage(webSocket: WebSocket, text: String) {
-                    scope.launch { webSocket.send(handle(text)) }
+                    scope.launch(Dispatchers.IO) { webSocket.send(handle(text)) }
                 }
                 override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                     webSocket.close(1000, null)
@@ -173,10 +186,15 @@ class NativeReverseBridge(
     }
 
     /** Answers one bridge frame; failures become the reply's `error`, never a dropped request. */
-    private suspend fun handle(frame: String): String {
+    internal suspend fun handle(frame: String): String {
         val request = runCatching { CoreJson.decodeFromString(BridgeRequest.serializer(), frame) }
             .getOrElse { return CoreJson.encodeToString(BridgeResponse.serializer(), BridgeResponse("", error = "bad request frame")) }
         val response = when (request.method) {
+            "/health", "/spider/call", "/spider/cancel", "/spider/reset" -> {
+                val runtime = spider
+                if (runtime == null) BridgeResponse(request.id, error = "local T3 disabled")
+                else BridgeResponse(request.id, runtime.handle(request.method, request.params))
+            }
             "webview.eval" -> runCatching {
                 val params = CoreJson.decodeFromJsonElement<WebEvalParams>(request.params)
                 val seeds = request.params["seedCookies"]?.let { CoreJson.decodeFromJsonElement<List<SeedCookie>>(it) }.orEmpty()
@@ -398,6 +416,8 @@ internal class SeedCookie(
     val expires: Long = 0,
 )
 
+private val douyinWriteCookies = setOf("sessionid", "sessionid_ss", "sid_tt", "sid_guard", "passport_csrf_token", "passport_csrf_token_default")
+
 /** Returns true when the page must reload under a different login. Called under evalLock, before page(). */
 internal fun seedWebCookies(manager: CookieManager, url: String, seeds: List<SeedCookie>): Boolean {
     val site = WebLoginSite.entries.firstOrNull { it.allowsNavigation(url) } ?: return false
@@ -421,21 +441,31 @@ internal fun seedWebCookies(manager: CookieManager, url: String, seeds: List<See
         }
     }
     val changedLogin = current(site.cookieUrl)[session.name] != session.value
+    val writeOrigin = "https://www-hj.douyin.com/"
+    val writeLoginChanged = site == WebLoginSite.DOUYIN && current(writeOrigin)[session.name] != session.value
     var wrote = false
     for (cookie in valid) {
         val domain = cookie.domain.trimStart('.').lowercase().ifEmpty { site.domain }
         val path = cookie.path.ifEmpty { "/" }
         val origin = if (domain == site.domain) site.cookieUrl.removeSuffix("/") + path else "https://$domain$path"
-        // A host-only www session won't accompany writes to www-hj. Keep refreshed
-        // tokens for the same account, but fill that missing domain login too.
-        val missingWriteSession = cookie === session && site == WebLoginSite.DOUYIN && domain == site.domain &&
-            current("https://www-hj.douyin.com/")[session.name] != session.value
-        if (!changedLogin && !missingWriteSession && !current(origin)[cookie.name].isNullOrEmpty()) continue
-        val header = buildString {
-            append("${cookie.name}=${cookie.value}; Domain=.$domain; Path=$path; Secure")
-            if (cookie.httpOnly) append("; HttpOnly")
+        val existing = current(origin)[cookie.name]
+        val sharedLogin = site == WebLoginSite.DOUYIN && path == "/" && cookie.name in douyinWriteCookies &&
+            (domain == site.domain || domain == "www.douyin.com")
+        val writeValue = if (sharedLogin) current(writeOrigin)[cookie.name] else null
+        val repair = sharedLogin && (changedLogin || writeLoginChanged || writeValue.isNullOrEmpty())
+        if (!changedLogin && !repair && !existing.isNullOrEmpty()) continue
+        val value = if (!changedLogin && !existing.isNullOrEmpty()) existing else cookie.value
+        fun header(scoped: Boolean) = buildString {
+            append("${cookie.name}=$value")
+            if (scoped) append("; Domain=.$domain")
+            append("; Path=$path; Secure")
+            if (cookie.httpOnly || (sharedLogin && !cookie.name.startsWith("passport_csrf"))) append("; HttpOnly")
         }
-        manager.setCookie(origin, header)
+        if (changedLogin || existing.isNullOrEmpty() || domain == site.domain) {
+            manager.setCookie(origin, header(scoped = true))
+        }
+        // An explicitly www-scoped export stays scoped. Only the write host needs a second copy.
+        if (repair && domain != site.domain) manager.setCookie(writeOrigin, header(scoped = false))
         wrote = true
     }
     if (wrote) manager.flush()
