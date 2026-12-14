@@ -63,6 +63,36 @@ func newPipTester(a *app, width, height int) *ui.Tester {
 // newTester shows a's window at its usual size.
 func newTester(a *app) *ui.Tester { return newTesterSized(a, 1100, 760) }
 
+// clickScrolled clicks label in the settings body, scrolling the row into view
+// when it starts out of view.
+//
+// How many rows fit depends on the UI font's line height. CI installs
+// fonts-wqy-microhei; a desktop without it renders taller lines, fits fewer
+// rows in the same tester, and a fixed scroll count per test leaves the row one
+// line out of view ("has no visible area", or "outside the window" once it is
+// past the bottom edge).
+func clickScrolled(t *testing.T, tt *ui.Tester, label string) {
+	t.Helper()
+	for range 40 {
+		err := tt.Click(label)
+		if err == nil {
+			return
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, "no visible area") && !strings.Contains(msg, "outside the window") {
+			t.Fatalf("click %s: %v", label, err)
+		}
+		dy := float32(120)
+		if r, ok := tt.Find(label); ok && r.Y < 300 {
+			dy = -120
+		}
+		tt.Scroll(600, 360, 0, dy)
+		tt.Advance(100 * time.Millisecond)
+		tt.Frame()
+	}
+	t.Fatalf("could not scroll %q into view", label)
+}
+
 // ready gives s a player, as once its video has loaded.
 func ready(t *testing.T, s *slot) {
 	vp, err := ui.NewVideoPlayer(still{})
@@ -1341,6 +1371,34 @@ func TestDMMediaAndEmojiDraft(t *testing.T) {
 	}
 }
 
+func TestDMChatPicture(t *testing.T) {
+	file, err := dy.DMFile("", samplePNG(t, 400, 250))
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := dy.Message{Text: "[图片]", Picture: file.LocalPicture()}
+	a := withRoots(&app{pages: []*page{stub("推荐", 1)}, posted: make(chan func(), 8)})
+	a.dms = &dms{chats: []dy.Chat{{ID: "friends", ShortID: 42, Peer: dy.User{Name: "朋友"}, Msgs: []dy.Message{peer}}}}
+	tt := newTester(a)
+	checkImage := func(label string) {
+		t.Helper()
+		waitFor(t, a, tt, func() bool {
+			r, ok := tt.Find(label)
+			if !ok {
+				return false
+			}
+			pixel := tt.Image().RGBAAt(int(r.X+r.W/2), int(r.Y+r.H/2))
+			// Resampling the solid orange fixture can round a channel down by one.
+			return pixel.R >= 198 && pixel.R <= 202 && pixel.G >= 98 && pixel.G <= 102 && pixel.B >= 58 && pixel.B <= 62
+		})
+	}
+	checkImage("查看私信图片")
+	if err := tt.Click("查看私信图片"); err != nil {
+		t.Fatal(err)
+	}
+	checkImage("切换图片缩放")
+}
+
 func TestDMAttachmentsConfirmAndRetry(t *testing.T) {
 	a := withRoots(&app{pages: []*page{stub("推荐", 1)}, posted: make(chan func(), 16)})
 	d := &dms{chats: []dy.Chat{{ID: "friends", ShortID: 42, Group: true, Peer: dy.User{Name: "群聊"}}}}
@@ -1393,6 +1451,11 @@ func TestDMAttachmentsConfirmAndRetry(t *testing.T) {
 	if len(d.pending["friends"]) != 1 || len(d.chats[0].Msgs) != 1 {
 		t.Fatal("partial success lost or repeated")
 	}
+	click("查看私信图片")
+	if !a.picViewer.open {
+		t.Fatal("sent image did not open")
+	}
+	click("关闭图片预览")
 	click("发送私信")
 	waitFor(t, a, tt, func() bool { return !d.sending })
 	if !slices.Equal(calls, []string{"friends/photo.png", "friends/plan.txt", "friends/plan.txt"}) || len(d.pending["friends"]) != 0 || len(d.chats[0].Msgs) != 2 {
@@ -2463,8 +2526,7 @@ func TestProgressDrag(t *testing.T) {
 }
 
 // However narrow the video, as with the comments open beside it in a small
-// window, the bar's controls stay within it: those it has no room for give
-// way, 全屏 and 网页全屏 never, and the time keeps to one line.
+// window, the bar's controls stay within it and the time keeps to one line.
 func TestBarFitsNarrowVideo(t *testing.T) {
 	t.Parallel()
 	p := stub("推荐", 1)
@@ -2765,12 +2827,12 @@ func TestReplies(t *testing.T) {
 		t.Fatal(err)
 	}
 	pump()
-	if !tt.HasText("回复一") || !tt.HasText("展开更多") || !tt.HasText("收起") {
+	if !tt.HasText("回复一") || !tt.HasText("全部展开") || !tt.HasText("收起") {
 		t.Fatalf("opened: %q", tt.Texts())
 	}
-	tt.Click("展开更多")
+	click(t, tt, "全部展开")
 	pump()
-	if !tt.HasText("丁 ▸ 丙") || !tt.HasText("回复二") || tt.HasText("展开更多") {
+	if !tt.HasText("丁 ▸ 丙") || !tt.HasText("回复二") || tt.HasText("全部展开") || tt.HasText("继续展开") {
 		t.Fatalf("all of them: %q", tt.Texts())
 	}
 	tt.Click("收起")
@@ -3173,6 +3235,20 @@ func TestHistoryLoadsAnew(t *testing.T) {
 	}
 }
 
+func TestDouyinHistoryAutoNext(t *testing.T) {
+	h := stub("观看历史", 4)
+	h.list[0].v.Live = &dy.Live{}
+	h.watchHistory, h.idx = true, 3
+	a := withRoots(&app{pages: []*page{h}, autoNext: true, posted: make(chan func(), 8)})
+	for _, want := range []int{2, 1, 1} {
+		a.advanceAfterFrame(h, h.list[h.idx])
+		(<-a.posted)()
+		if h.idx != want || a.toast != "" {
+			t.Fatalf("playing index %d, toast %q, want %d without crossing into live history", h.idx, a.toast, want)
+		}
+	}
+}
+
 // 观看历史's search field finds, on Enter, the videos whose caption or author
 // has every word typed, through all of the history: pages with none are gone
 // through, and 观看历史 itself stays as it was (#61).
@@ -3220,6 +3296,10 @@ func TestFindInHistory(t *testing.T) {
 		t.Fatal("Enter opened no results")
 	}
 	run(q)
+	q.idx = 1
+	if !a.hasAutoNext(q) {
+		t.Error("older history match should autoplay toward the newer one")
+	}
 	var found, kept []string
 	for _, s := range q.list {
 		found = append(found, s.v.ID)
@@ -3888,19 +3968,19 @@ func TestSmallWindowFillsWithVideo(t *testing.T) {
 	ready(t, a.pages[0].list[0])
 	a.fill()
 	tt.Frame()
-	if a.theater || !tt.HasText("设置") {
+	if _, settings := tt.Find("设置"); a.theater || !settings {
 		t.Fatal("a regular window should show the regular layout")
 	}
 	tt.SetSize(520, 320)
 	tt.Frame()
 	tt.Frame()
-	if !a.theater || tt.HasText("设置") {
+	if _, settings := tt.Find("设置"); !a.theater || settings {
 		t.Fatalf("shrunk: 网页全屏 %v, texts %q", a.theater, tt.Texts())
 	}
 	tt.SetSize(1100, 760)
 	tt.Frame()
 	tt.Frame()
-	if a.theater || !tt.HasText("设置") {
+	if _, settings := tt.Find("设置"); a.theater || !settings {
 		t.Fatal("grown back: the regular layout should return")
 	}
 

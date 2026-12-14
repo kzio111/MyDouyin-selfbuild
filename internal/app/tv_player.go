@@ -104,18 +104,18 @@ type tvPlayer struct {
 	seekWait seekWait
 	dragAt   float32
 
+	dm            tvDanmaku
 	hud           hgStageHUD
 	speedOpen     bool
 	volumeOpen    bool
 	streamOpen    bool
 	audioMenuOpen bool
 	subMenuOpen   bool
-	skipOpen      bool
 	castOpen      bool
 
 	// 片头片尾: the title's skip rule, and where a freshly opened stream
 	// starts, settled once its duration is known (AVPlayer reports 0 at first).
-	skip         tvbox.SkipRule
+	skip         dramaSkip
 	introDone    bool // the intro was skipped once this episode
 	startPending bool
 	startAt      time.Duration
@@ -332,6 +332,7 @@ func (tp *tvPlayer) releasePlayer() {
 		tp.cancel()
 		tp.cancel = nil
 	}
+	tp.dm.stop()
 	tp.loading = false
 	tp.loadGen++
 	tp.pl.close()
@@ -454,6 +455,7 @@ func (tp *tvPlayer) seekMedia(t time.Duration) {
 	if cp, ok := tp.pl.vp.(hgClockPlayer); ok {
 		cp.Seek(t)
 	}
+	tp.dm.field.seek(t)
 	tp.seekTo, tp.seeking = t, true
 	tp.lastAt, tp.resume = t, t
 	tp.finished = false
@@ -608,6 +610,7 @@ func (a *app) tvTogglePlay() {
 	}
 	if tp.finished {
 		tp.finished = false
+		tp.dm.field = dmField{}
 		tp.seekMedia(0)
 		tp.seekWait.start()
 		tp.paused = false
@@ -830,6 +833,20 @@ func (a *app) tvSwitchFallback(tp *tvPlayer, route, ep int, resume time.Duration
 	tp.status = fmt.Sprintf("当前线路不可用，正在切换 %s…", tvFirst(tp.detail.Routes[route].Flag, fmt.Sprintf("线路 %d", route+1)))
 }
 
+// Keep season numbers when matching filenames, but allow EP02 and 第2集
+// on routes that omit the season. A duplicate episode number is ambiguous.
+func tvEpisodeNumbers(name string) (season, episode int) {
+	if m := tvEpSeasonEpRe.FindStringSubmatch(name); m != nil {
+		season, _ = strconv.Atoi(m[1])
+		episode, _ = strconv.Atoi(m[2])
+	} else if m := tvEpShortEpRe.FindStringSubmatch(name); m != nil {
+		episode, _ = strconv.Atoi(m[1])
+	} else if m := tvEpLeadNumRe.FindStringSubmatch(name); m != nil && len(m[1]) <= 3 {
+		episode, _ = strconv.Atoi(m[1])
+	}
+	return season, episode
+}
+
 // Transcoded episodes can arrive in a different order, or omit a file.
 func (tp *tvPlayer) transcodeEpisode(eps []tvbox.Episode) int {
 	current, ok := tp.episode()
@@ -847,7 +864,23 @@ func (tp *tvPlayer) transcodeEpisode(eps []tvbox.Episode) int {
 		}
 		match = i
 	}
-	if match < 0 && !tp.series() && len(eps) == 1 {
+	if match >= 0 {
+		return match
+	}
+	if season, number := tvEpisodeNumbers(name); number > 0 {
+		for i, ep := range eps {
+			s, n := tvEpisodeNumbers(tvCleanEpisodeRaw(ep.Name))
+			if n != number || season != 0 && s != 0 && season != s {
+				continue
+			}
+			if match >= 0 {
+				return -1
+			}
+			match = i
+		}
+		return match
+	}
+	if !tp.series() && len(eps) == 1 {
 		// A single movie may be labelled 正片 on one route and by title on the other.
 		for _, s := range []string{name, tvCleanEpisodeRaw(eps[0].Name)} {
 			if tvEpShortEpRe.MatchString(s) || tvEpSeasonEpRe.MatchString(s) || tvEpLeadNumRe.MatchString(s) {
@@ -859,25 +892,50 @@ func (tp *tvPlayer) transcodeEpisode(eps []tvbox.Episode) int {
 	return match
 }
 
+var tvOriginalRoute = regexp.MustCompile(`原[画畫]|直[链鏈连連]`)
+
+func tvTranscodeRoute(flag string) bool {
+	name, _, _ := strings.Cut(flag, "#")
+	return strings.Contains(name, "转码") || strings.Contains(name, "轉碼") || strings.HasSuffix(name, "智") && tvMatchesPanApp(name, "夸克")
+}
+
 func (a *app) tvTryTranscode(tp *tvPlayer, resume time.Duration) bool {
 	if tp.live || tp.remoteLib != nil || tp.movy4K || tp.cast != nil {
 		return false
 	}
 	src, ok := tp.route()
-	original := strings.Contains(src.Flag, "原画") || strings.Contains(src.Flag, "直链") || strings.Contains(src.Flag, "直连")
-	if !ok || !original || strings.Contains(src.Flag, "转码") {
+	if !ok || !tvOriginalRoute.MatchString(src.Flag) || tvTranscodeRoute(src.Flag) {
 		return false
 	}
+	name, group, _ := strings.Cut(src.Flag, "#")
+	bare := strings.Trim(tvOriginalRoute.ReplaceAllString(name, ""), " /、-_") == ""
+	route, episode := -1, -1
 	for i, r := range tp.detail.Routes {
-		if tp.triedRoutes[i] || !strings.Contains(r.Flag, "转码") || !tvMatchesPanApp(r.Flag, src.Flag) {
+		if tp.triedRoutes[i] || !tvTranscodeRoute(r.Flag) {
+			continue
+		}
+		target, otherGroup, _ := strings.Cut(r.Flag, "#")
+		if group != "" && otherGroup != "" && group != otherGroup {
+			continue
+		}
+		if !bare && !tvMatchesPanApp(target, name) {
 			continue
 		}
 		if match := tp.transcodeEpisode(r.Episodes); match >= 0 {
-			a.tvSwitchFallback(tp, i, match, resume)
-			return true
+			if route >= 0 { // A bare direct link must have a unique counterpart.
+				return false
+			}
+			route, episode = i, match
+			if !bare {
+				break
+			}
 		}
 	}
-	return false
+	if route < 0 {
+		return false
+	}
+	a.tvSwitchFallback(tp, route, episode, resume)
+	return true
 }
 
 // Try another direct route on the same site, then an untried 片源.
@@ -886,7 +944,7 @@ func (a *app) tvFallbackVOD(tp *tvPlayer, resume time.Duration) bool {
 		return false
 	}
 	for i, r := range tp.detail.Routes {
-		if i == tp.routeIdx || tp.triedRoutes[i] || strings.Contains(r.Flag, "转码") {
+		if i == tp.routeIdx || tp.triedRoutes[i] || tvTranscodeRoute(r.Flag) {
 			continue
 		}
 		if tp.epIdx < 0 || tp.epIdx >= len(r.Episodes) || !tvbox.IsDirectMediaURL(r.Episodes[tp.epIdx].URL) {
@@ -1119,6 +1177,9 @@ func (a *app) tvPlayEpisodeCore(tp *tvPlayer, routeIdx, epIdx int, resume time.D
 		a.tvCheckpoint(true)
 	}
 	tp.releasePlayer()
+	if epIdx != tp.epIdx || routeIdx != tp.routeIdx {
+		tp.dm = tvDanmaku{}
+	}
 	ep := tp.detail.Routes[routeIdx].Episodes[epIdx]
 	if file, ok := tp.remoteFiles[ep.URL]; ok && file.Path != tp.vod.ID {
 		tp.vod = tvRemoteVod(*tp.remoteLib, file)
@@ -1150,7 +1211,14 @@ func (a *app) tvPlayEpisodeCore(tp *tvPlayer, routeIdx, epIdx int, resume time.D
 	tp.movyGen++
 	tp.ext, tp.extName = tvExtAuto, ""
 	if t.store != nil {
-		tp.skip = t.store.GetSkipRule(tp.site.Key, tp.vod.ID)
+		site, id := tp.site.Key, tp.vod.ID
+		tp.skip = dramaSkip{SkipRule: t.store.GetSkipRule(site, id), save: func(rule tvbox.SkipRule) error {
+			state, err := t.store.SetSkipRule(site, id, rule)
+			if err == nil {
+				t.state = state
+			}
+			return err
+		}}
 	}
 	if c := tp.cast; c != nil { // the renderer follows to this episode once it opens
 		c.releaseProxy()
@@ -1206,6 +1274,9 @@ func (a *app) tvResolve(tp *tvPlayer) {
 				err = tvbox.ErrNoPlayableURL
 			}
 			if err != nil {
+				if a.tvTryTranscode(tp, tp.resume) {
+					return
+				}
 				tp.errMsg = tvErrorText(err)
 				return
 			}
@@ -1217,6 +1288,9 @@ func (a *app) tvResolve(tp *tvPlayer) {
 				a.tvLoadSubtitle(tp, tvPickSubtitle(res.Subs))
 			}
 			if tp.streamURL() == "" {
+				if a.tvTryTranscode(tp, tp.resume) {
+					return
+				}
 				tp.errMsg = tvErrorText(onOff(res.Parse || res.JX, tvbox.ErrNeedWebSniff, tvbox.ErrNoPlayableURL))
 				return
 			}
@@ -1997,8 +2071,7 @@ func (a *app) tvTick(tp *tvPlayer, at, dur time.Duration) {
 	if tp.paused || tp.finished {
 		return
 	}
-	outro := tvSec(tp.skip.OutroSec)
-	skipOutro := outro > 0 && dur > outro+30*time.Second && at >= dur-outro && tp.epIdx+1 < len(tp.episodes())
+	skipOutro := tp.skip.inOutro(at, dur) && tp.epIdx+1 < len(tp.episodes())
 	if skipOutro || tp.ended(at, dur) {
 		tp.finished = true
 		a.tvCheckpoint(true)
@@ -2121,7 +2194,7 @@ func (a *app) tvStage(c *ui.Context, t *tvApp, tp *tvPlayer) {
 		picture := ui.Box(c.Key("tv-picture")).Absolute().Top(0).Left(0).Right(0).Bottom(0).HandleInput(a.videoInput(a.tvTogglePlay))
 		bounds := box.Bounds()
 		px, py, over := box.PointerPosition()
-		overBar := over && bounds.H > 0 && py >= bounds.H-72
+		overBar := over && bounds.H > 0 && py >= bounds.H-96
 		pinned := tp.paused || tp.dragging || tp.errMsg != "" || tp.detailErr != "" ||
 			tp.menuOpen() || overBar || tp.hud.overlayHovered
 		wantControls, hideIn := tp.hud.want(c.Now(), px, py, over, pinned)
@@ -2158,6 +2231,7 @@ func (a *app) tvStage(c *ui.Context, t *tvApp, tp *tvPlayer) {
 			c.After(250 * time.Millisecond)
 		}
 
+		a.tvDanmakuLayer(c, tp, bounds, overBar)
 		subBottom := onOff(wantControls, float32(76), 28)
 		hasNative := tp.subLoading || tp.hasSubtitleActive()
 		if !a.syncAndDrawAISubtitle(c, "tv", tp.aiSubSource(), at, tp.paused, hasNative, subBottom, bounds.H) {
@@ -2378,8 +2452,9 @@ const (
 	tvBarSub
 	tvBarSpeed
 	tvBarCast
-	tvBarSplit // 分屏 (#166)
+	tvBarDanmaku
 	tvBarSkip
+	tvBarSplit // 分屏 (#166)
 	tvBarExt
 	tvBarRotate
 )
@@ -2397,17 +2472,18 @@ func (a *app) tvControls(c *ui.Context, tp *tvPlayer, at, dur time.Duration, w, 
 	winW, _ := a.roomSize(c)
 	fit := a.fitFor(c, tp.pl.vp, w, tvBarBase, sidePanel(&tp.drawerOpen, sideW(winW)))
 	show := fitBar(w-fit.width(), tvBarBase, []float32{
-		tvBarDrawer: 61,
-		tvBarNav:    onOff(multi, float32(70), 0),
-		tvBarStream: onOff(streams, float32(82), 0),
-		tvBarAudio:  onOff(hasMultiAudio, float32(64), 0),
-		tvBarSub:    onOff(subs, float32(64), 0),
-		tvBarSplit:  36,
-		tvBarSpeed:  onOff(!tp.live, float32(49), 0),
-		tvBarCast:   onOff(tp.cast != nil, float32(62), 49),
-		tvBarSkip:   onOff(!tp.live, float32(74), 0),
-		tvBarExt:    110,
-		tvBarRotate: onOff(a.canShowRotateButton(), float32(rotationButtonSize+4), 0),
+		tvBarDrawer:  onOff(uiEnglish.Load(), float32(112), 61),
+		tvBarNav:     onOff(multi, float32(70), 0),
+		tvBarStream:  onOff(streams, float32(82), 0),
+		tvBarAudio:   onOff(hasMultiAudio, float32(64), 0),
+		tvBarSub:     onOff(subs, float32(64), 0),
+		tvBarSplit:   36,
+		tvBarSpeed:   onOff(!tp.live, float32(49), 0),
+		tvBarCast:    onOff(tp.cast != nil, float32(62), 49),
+		tvBarDanmaku: onOff(!tp.live, onOff(uiEnglish.Load(), float32(95), 52), 0),
+		tvBarSkip:    onOff(!tp.live, dramaSkipWidth(), 0),
+		tvBarExt:     110,
+		tvBarRotate:  onOff(a.canShowRotateButton(), float32(rotationButtonSize+4), 0),
 	})
 	col := ui.Column(c.Key("tv-controls")).Absolute().Left(0).Right(0).Bottom(0).
 		Opacity(alpha).Translate(0, (1-alpha)*8).Gradient(ui.RGBA(0, 0, 0, 0), ui.RGBA(0, 0, 0, 0.65), 180)
@@ -2464,14 +2540,17 @@ func (a *app) tvControls(c *ui.Context, tp *tvPlayer, at, dur time.Duration, w, 
 			if hasMultiAudio && show[tvBarAudio] {
 				a.tvAudioMenu(c, tp)
 			}
+			if !tp.live {
+				a.tvDanmakuMenu(c, tp, show[tvBarDanmaku])
+			}
 			if subs && show[tvBarSub] {
 				a.tvSubMenu(c, tp)
 			}
 			if !tp.live && show[tvBarSpeed] {
 				a.tvSpeedMenu(c, tp)
 			}
-			if !tp.live && show[tvBarSkip] {
-				a.tvSkipMenu(c, tp, at, dur)
+			if !tp.live {
+				a.dramaSkipMenu(c, show[tvBarSkip], "tv-skip", &tp.skip, at, dur, 0, func() { a.tvCloseMenus(tp) })
 			}
 			a.tvVolumeButton(c, tp)
 			a.fitButton(c, "tv-fit", fit)
@@ -2558,98 +2637,12 @@ func (a *app) tvProgress(c *ui.Context, tp *tvPlayer, at, dur time.Duration) {
 }
 
 func (tp *tvPlayer) menuOpen() bool {
-	return tp.speedOpen || tp.volumeOpen || tp.streamOpen || tp.audioMenuOpen || tp.subMenuOpen || tp.skipOpen || tp.castOpen
+	return tp.dm.open || tp.speedOpen || tp.volumeOpen || tp.streamOpen || tp.audioMenuOpen || tp.subMenuOpen || tp.skip.open || tp.castOpen
 }
 
 func (a *app) tvCloseMenus(tp *tvPlayer) {
 	tp.speedOpen, tp.volumeOpen, tp.streamOpen, tp.audioMenuOpen, tp.subMenuOpen = false, false, false, false, false
-	tp.skipOpen, tp.castOpen = false, false
-}
-
-// --- 片头 / 片尾 ---
-
-var tvSkipPresets = []int{0, 30, 60, 90, 120}
-
-func tvSec(n int) time.Duration { return time.Duration(n) * time.Second }
-
-// tvClock is m:ss, as in 「已跳过片头 1:30」.
-func tvClock(d time.Duration) string {
-	s := int(d / time.Second)
-	return fmt.Sprintf("%d:%02d", s/60, s%60)
-}
-
-// tvSetSkip saves the title's intro/outro rule; it applies from the next
-// episode opened, and to the outro of this one.
-func (a *app) tvSetSkip(tp *tvPlayer, rule tvbox.SkipRule) {
-	t := a.tv
-	if t == nil || t.store == nil || tp == nil || tp.live {
-		return
-	}
-	st, err := t.store.SetSkipRule(tp.site.Key, tp.vod.ID, rule)
-	if err != nil {
-		a.toast = "保存失败：" + err.Error()
-		return
-	}
-	t.state, tp.skip = st, rule
-	switch {
-	case rule.IntroSec == 0 && rule.OutroSec == 0:
-		a.toast = "已关闭跳过片头片尾"
-	default:
-		a.toast = tvJoin(onOff(rule.IntroSec > 0, "片头 "+tvClock(tvSec(rule.IntroSec)), ""), onOff(rule.OutroSec > 0, "片尾 "+tvClock(tvSec(rule.OutroSec)), "")) + "，整部影片生效"
-	}
-}
-
-func (a *app) tvSkipMenu(c *ui.Context, tp *tvPlayer, at, dur time.Duration) {
-	on := tp.skip.IntroSec > 0 || tp.skip.OutroSec > 0
-	btn := chip(c.Key("tv-skip"), "片头片尾", on)
-	if btn.Clicked() {
-		open := !tp.skipOpen
-		a.tvCloseMenus(tp)
-		tp.skipOpen = open
-	}
-	barMenu(c, "tv-skip-menu", btn, &tp.skipOpen, 256, func() {
-		for _, row := range []struct {
-			name  string
-			sec   int
-			apply func(int) tvbox.SkipRule
-		}{
-			{"片头", tp.skip.IntroSec, func(s int) tvbox.SkipRule { return tvbox.SkipRule{IntroSec: s, OutroSec: tp.skip.OutroSec} }},
-			{"片尾", tp.skip.OutroSec, func(s int) tvbox.SkipRule { return tvbox.SkipRule{IntroSec: tp.skip.IntroSec, OutroSec: s} }},
-		} {
-			ui.Row(c.Key("tv-skip-row:" + row.name)).Height(30).PaddingX(6).Gap(2).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, tl(row.name+onOff(row.sec > 0, " "+tvClock(tvSec(row.sec)), ""))).FontSize(12.5).FontWeight(600).TextColor(vid.text).Width(68).SingleLine()
-				for _, s := range tvSkipPresets {
-					label := onOff(s == 0, "关", strconv.Itoa(s)+"s")
-					b := ui.ButtonBase(c.Key(fmt.Sprintf("tv-skip:%s:%d", row.name, s))).Height(24).PaddingX(6).Radius(6).Center().
-						FocusRing(false).Label(tl(row.name + " " + label))
-					if b.Hovered() {
-						b.Background(vid.press)
-					}
-					b.Children(func() {
-						ui.Text(c, tl(label)).FontSize(12).FontWeight(onOff(s == row.sec, 700, 500)).TextColor(onOff(s == row.sec, vid.accent, vid.text)).SingleLine()
-					})
-					if b.Clicked() {
-						a.tvSetSkip(tp, row.apply(s))
-					}
-				}
-			})
-		}
-		known := dur > 0 && tp.pl.vp != nil
-		intro := choice(c, "以当前进度设为片头"+onOff(known, "（"+tvClock(at)+"）", ""), false)
-		if !known {
-			intro.Disabled(true)
-		} else if intro.Clicked() {
-			tp.skipOpen = false
-			a.tvSetSkip(tp, tvbox.SkipRule{IntroSec: int(at / time.Second), OutroSec: tp.skip.OutroSec})
-		}
-		outro := choice(c, "以剩余时间设为片尾"+onOff(known, "（"+tvClock(dur-at)+"）", ""), false)
-		if !known {
-			outro.Disabled(true)
-		} else if outro.Clicked() {
-			tp.skipOpen = false
-			a.tvSetSkip(tp, tvbox.SkipRule{IntroSec: tp.skip.IntroSec, OutroSec: int((dur - at) / time.Second)})
-		}
-	})
+	tp.skip.open, tp.castOpen, tp.dm.open = false, false, false
 }
 
 // --- DLNA 投屏 ---

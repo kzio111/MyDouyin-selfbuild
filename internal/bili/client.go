@@ -555,7 +555,7 @@ func (c *Client) Popular(ctx context.Context, page int) ([]Video, bool, error) {
 	return out, !payload.NoMore && len(out) > 0, nil
 }
 
-// Ranking fetches Bilibili's partition ranking list (/x/web-interface/ranking/v2).
+// Ranking sends the web channel's tid (RankCategories.ID) as rid, or 0 for 全站.
 func (c *Client) Ranking(ctx context.Context, rid int) ([]Video, error) {
 	params := map[string]string{
 		"rid":  itoa(rid),
@@ -584,6 +584,11 @@ func (c *Client) Ranking(ctx context.Context, rid int) ([]Video, error) {
 
 // Search queries Bilibili videos by keyword.
 func (c *Client) Search(ctx context.Context, keyword string, page int) ([]Video, bool, error) {
+	return c.SearchWithOrder(ctx, keyword, page, SearchDefault)
+}
+
+// SearchWithOrder asks Bilibili to sort the full result set before paging.
+func (c *Client) SearchWithOrder(ctx context.Context, keyword string, page int, order SearchOrder) ([]Video, bool, error) {
 	keyword = strings.TrimSpace(keyword)
 	if keyword == "" {
 		return nil, false, nil
@@ -593,6 +598,7 @@ func (c *Client) Search(ctx context.Context, keyword string, page int) ([]Video,
 	}
 	params := map[string]string{
 		"search_type": "video",
+		"order":       string(order),
 		"keyword":     keyword,
 		"page":        itoa(page),
 	}
@@ -1342,9 +1348,10 @@ func dashCodecRank(t DASHMedia, targetQN int, preferH264 bool) int {
 			return 10
 		}
 	}
-	// macOS Apple Silicon: prefer hvc1/avc1 ahead of hev1 (which can fail
-	// strict Apple HLS fMP4 validation on some 4K/HDR streams) and AV1.
-	if targetQN >= 120 {
+	// macOS Apple Silicon (4K+) and iOS (all tiers): prefer hvc1 ahead of avc1
+	// and hev1. On iOS, hvc1 halves mobile bandwidth and avoids AVPlayer's green
+	// macroblock decode bug on some Bilibili High@L5.1 vertical avc1 streams.
+	if targetQN >= 120 || runtime.GOOS == "ios" {
 		switch cid {
 		case 12:
 			if isHev1 {

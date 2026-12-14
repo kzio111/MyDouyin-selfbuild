@@ -78,6 +78,12 @@ final class MediaDetailViewController: UIViewController {
     private var isSynopsisExpanded: Bool = false
     private var isStudioFollowed: Bool = false
     private var relatedShelfItems: [RelatedShelfItem] = []
+    /// False until the core's detail replaces the hero built from the card.
+    private var isDetailLoaded = false
+    private var detailTask: Task<Void, Never>?
+    /// Cached details for sibling seasons fetched when the user taps another season tab.
+    private var loadedSeasonDetails: [String: MediaDetailData] = [:]
+    private var seasonLoadTask: Task<Void, Never>?
 
     private weak var previousPopGestureDelegate: UIGestureRecognizerDelegate?
     private var shareBarButtonItem: UIBarButtonItem?
@@ -94,6 +100,18 @@ final class MediaDetailViewController: UIViewController {
         return detail.seasons[selectedSeasonIndex]
     }
 
+    private var activeSeasonDetail: MediaDetailData {
+        if let sid = activeSeason?.seriesId, !sid.isEmpty, let cached = loadedSeasonDetails[sid] {
+            return cached
+        }
+        return detail
+    }
+
+    private var activeSeasonCard: MediaCard {
+        guard let season = activeSeason else { return detail.card }
+        return loadedSeasonDetails[season.seriesId]?.card ?? detail.card(for: season)
+    }
+
     private var activeMood: ArtworkMood {
         activeSeason?.mood ?? card.artworkMood
     }
@@ -103,12 +121,16 @@ final class MediaDetailViewController: UIViewController {
     }
 
     private var currentRoute: MediaRoute? {
-        guard detail.routes.indices.contains(selectedRouteIndex) else { return detail.routes.first }
-        return detail.routes[selectedRouteIndex]
+        let src = activeSeasonDetail
+        guard src.routes.indices.contains(selectedRouteIndex) else { return src.routes.first }
+        return src.routes[selectedRouteIndex]
     }
 
     private var activeSeasonEpisodes: [EpisodeItem] {
         if let season = activeSeason {
+            if !season.seriesId.isEmpty, let cached = loadedSeasonDetails[season.seriesId] {
+                return cached.routes.first?.episodes ?? season.episodes
+            }
             if detail.routes.count > 1 && selectedSeasonIndex == detail.activeSeasonIndex {
                 return currentRoute?.episodes ?? season.episodes
             }
@@ -197,6 +219,7 @@ final class MediaDetailViewController: UIViewController {
     private let primaryActionButton = UIButton(type: .system)
     private let collectButton = FrostedCircleActionButton()
     private let novelButton = FrostedCircleActionButton()
+    private let downloadButton = FrostedCircleActionButton()
 
     // Unified Mood-Tinted Content Surface
     private let contentContainer = UIView()
@@ -243,6 +266,7 @@ final class MediaDetailViewController: UIViewController {
     private let bottomCommentsContainer = UIView()
     private let bottomCommentsControl = DetailPressControl()
     private let bottomCommentsLabel = UILabel()
+    private let detailStatusView = DetailLoadStatusView()
     private let bottomCommentsCountLabel = UILabel()
 
     // MARK: - Init
@@ -251,23 +275,92 @@ final class MediaDetailViewController: UIViewController {
         self.card = card
         self.store = store
         self.router = router
-        self.detail = store.repository.detail(for: card)
+        self.detail = Self.placeholderDetail(for: card)
         super.init(nibName: nil, bundle: nil)
 
         overrideUserInterfaceStyle = .dark
+    }
 
-        if detail.seasons.indices.contains(detail.activeSeasonIndex) {
-            self.selectedSeasonIndex = detail.activeSeasonIndex
-        } else {
-            self.selectedSeasonIndex = 0
+    /// What the card alone tells: the hero shows at once while the core's detail loads.
+    private static func placeholderDetail(for card: MediaCard) -> MediaDetailData {
+        MediaDetailData(
+            card: card, seriesTitle: card.title, seriesMeta: card.subtitle, studioName: card.author,
+            description: "", year: "", area: "", tags: [], actors: [], castMembers: [], seasons: [],
+            activeSeasonIndex: 0, originalNovelCard: nil, routes: [], resumeRouteId: "",
+            resumeEpisodeIndex: max(0, card.episode - 1), resumePositionSec: card.progressSec,
+            collected: false, followed: false, related: [], comments: []
+        )
+    }
+
+    /// GET /api/v1/modes/{mode}/detail; a failure leaves the hero and offers a retry.
+    private func loadDetail() {
+        detailTask?.cancel()
+        detailStatusView.configure(loading: true, message: nil)
+        detailTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let loaded = try await self.store.media().detail(for: self.card)
+                guard !Task.isCancelled else { return }
+                self.apply(loaded)
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.detailStatusView.configure(loading: false, message: "详情加载失败：\(error.localizedDescription)")
+            }
         }
+    }
 
-        if let resumeIdx = detail.routes.firstIndex(where: { $0.id == detail.resumeRouteId }) {
-            self.selectedRouteIndex = resumeIdx
+    private func apply(_ loaded: MediaDetailData) {
+        detail = loaded
+        loadedSeasonDetails[loaded.card.id] = loaded
+        isDetailLoaded = true
+        detailStatusView.configure(loading: false, message: nil)
+        selectedSeasonIndex = loaded.seasons.indices.contains(loaded.activeSeasonIndex) ? loaded.activeSeasonIndex : 0
+        selectedRouteIndex = loaded.routes.firstIndex(where: { $0.id == loaded.resumeRouteId }) ?? 0
+        selectedRangeIndex = loaded.resumeEpisodeIndex >= 30 ? loaded.resumeEpisodeIndex / 30 : 0
+        isStudioFollowed = loaded.followed
+        if !store.usesMockData {
+            store.setCollected(loaded.collected, card: card)
         }
+        novelButton.isHidden = loaded.originalNovelCard == nil
 
-        if detail.resumeEpisodeIndex >= 30 {
-            self.selectedRangeIndex = detail.resumeEpisodeIndex / 30
+        configureStaticHeroContent()
+        rebuildSeasonTabs()
+        applyActiveSeason(animated: false)
+        rebuildCast()
+        updateTagsContent()
+        refreshStudioFollowState()
+        refreshCollectState()
+    }
+
+    private func loadSeasonDetailIfNeeded(for season: SeasonItem, at index: Int) {
+        guard !store.usesMockData,
+              !season.seriesId.isEmpty,
+              !season.isUpcoming,
+              loadedSeasonDetails[season.seriesId] == nil,
+              let repository = store.coreRepository else { return }
+
+        seasonLoadTask?.cancel()
+        detailStatusView.configure(loading: true, message: "正在加载「\(season.label)」选集…")
+        let targetCard = activeSeasonCard
+        let expectedId = season.seriesId
+        seasonLoadTask = Task { [weak self] in
+            do {
+                let fetched = try await repository.detail(for: targetCard)
+                guard !Task.isCancelled, let self else { return }
+                self.loadedSeasonDetails[expectedId] = fetched
+                self.detailStatusView.configure(loading: false, message: nil)
+                if self.selectedSeasonIndex == index {
+                    self.selectedRouteIndex = 0
+                    self.selectedRangeIndex = fetched.resumeEpisodeIndex >= 30 ? fetched.resumeEpisodeIndex / 30 : 0
+                    self.applyActiveSeason(animated: false)
+                }
+            } catch {
+                guard !Task.isCancelled, let self else { return }
+                self.detailStatusView.configure(loading: false, message: nil)
+                if self.selectedSeasonIndex == index {
+                    ToastPresenter.show("加载 \(season.label) 失败：\(error.localizedDescription)", in: self)
+                }
+            }
         }
     }
 
@@ -296,6 +389,7 @@ final class MediaDetailViewController: UIViewController {
         refreshStudioFollowState()
         refreshCollectState()
         refreshMoreMenu()
+        loadDetail()
 
         registerForTraitChanges([UITraitHorizontalSizeClass.self]) { (self: MediaDetailViewController, _) in
             self.updateHeroStageHeightForTraits()
@@ -523,6 +617,12 @@ final class MediaDetailViewController: UIViewController {
                 self?.didTapComments()
             },
         ]
+
+        if canDownload {
+            actions.append(UIAction(title: "离线下载", image: UIImage(systemName: "arrow.down.to.line")) { [weak self] _ in
+                self?.didTapDownload()
+            })
+        }
 
         if detail.originalNovelCard != nil {
             actions.append(
@@ -803,8 +903,14 @@ final class MediaDetailViewController: UIViewController {
         novelButton.isHidden = (detail.originalNovelCard == nil)
         novelButton.addTarget(self, action: #selector(didTapOriginalNovel), for: .touchUpInside)
 
+        downloadButton.configure(symbolName: "arrow.down.to.line", tint: .white, highlightedBorder: false)
+        downloadButton.accessibilityLabel = "下载"
+        downloadButton.isHidden = !canDownload
+        downloadButton.addTarget(self, action: #selector(didTapDownload), for: .touchUpInside)
+
         actionRow.addArrangedSubview(primaryActionButton)
         actionRow.addArrangedSubview(collectButton)
+        actionRow.addArrangedSubview(downloadButton)
         actionRow.addArrangedSubview(novelButton)
 
         heroOverlayStack.addArrangedSubview(eyebrowRow)
@@ -879,6 +985,8 @@ final class MediaDetailViewController: UIViewController {
         let relatedBlock = buildRelatedSection()
         let bottomCommentsRow = buildBottomCommentsRow()
 
+        detailStatusView.onRetry = { [weak self] in self?.loadDetail() }
+        contentStack.addArrangedSubview(detailStatusView)
         contentStack.addArrangedSubview(seasonBlock)
         contentStack.setCustomSpacing(16, after: seasonBlock)
         contentStack.addArrangedSubview(infoBlock)
@@ -1314,7 +1422,8 @@ final class MediaDetailViewController: UIViewController {
             self.heroArtworkView.configure(
                 mood: self.activeMood,
                 monogram: "",
-                showBottomScrim: false
+                showBottomScrim: false,
+                coverURL: self.activeSeason?.coverURL ?? self.activeSeasonDetail.card.coverURL ?? self.card.coverURL
             )
         }
 
@@ -1460,7 +1569,8 @@ final class MediaDetailViewController: UIViewController {
                     trailingParts.append(detail.year)
                 }
                 if card.totalEpisodes > 1 {
-                    trailingParts.append("全 \(episodesCount) \(episodeUnit)")
+                    let count = max(episodesCount, card.totalEpisodes)
+                    trailingParts.append("全 \(count) \(episodeUnit)")
                 } else if !card.formattedDuration.isEmpty {
                     trailingParts.append(card.formattedDuration)
                 } else if !detail.area.isEmpty {
@@ -1532,31 +1642,39 @@ final class MediaDetailViewController: UIViewController {
     private func updatePrimaryActionTitle() {
         let symbolName: String
         let titleText: String
+        let isUpcoming = activeSeason?.isUpcoming == true
+        let currentDetail = activeSeasonDetail
+        let currentCard = activeSeasonCard
 
-        switch card.source {
-        case .fanqie:
-            symbolName = "book.fill"
-            let ch = max(1, card.episode)
-            titleText = ch > 1 ? "续读 第 \(ch) 章" : "立即阅读"
-        case .ximalaya:
-            symbolName = "headphones"
-            let ep = max(1, card.episode)
-            titleText = (card.progressSec > 0 || ep > 1) ? "续听 第 \(ep) 期" : "立即收听"
-        default:
-            symbolName = "play.fill"
-            let isResumeSeason = detail.seasons.isEmpty || selectedSeasonIndex == detail.activeSeasonIndex
-            let ep = detail.resumeEpisodeIndex + 1
-            if isResumeSeason && ((detail.resumePositionSec > 0 && card.totalEpisodes > 1) || ep > 1) {
-                titleText = "续播 第 \(ep) 集"
-            } else if isResumeSeason && detail.resumePositionSec > 0 {
-                titleText = "续播 \(MediaFormat.clock(detail.resumePositionSec))"
-            } else {
-                titleText = "开始观看"
+        if isUpcoming {
+            symbolName = "clock"
+            titleText = "暂未上线"
+        } else {
+            switch card.source {
+            case .fanqie:
+                symbolName = "book.fill"
+                let ch = max(1, currentCard.episode)
+                titleText = ch > 1 ? "续读 第 \(ch) 章" : "立即阅读"
+            case .ximalaya:
+                symbolName = "headphones"
+                let ep = max(1, currentCard.episode)
+                titleText = (currentCard.progressSec > 0 || ep > 1) ? "续听 第 \(ep) 期" : "立即收听"
+            default:
+                symbolName = "play.fill"
+                let isResumeSeason = detail.seasons.isEmpty || selectedSeasonIndex == detail.activeSeasonIndex || loadedSeasonDetails[currentCard.id] != nil
+                let ep = currentDetail.resumeEpisodeIndex + 1
+                if isResumeSeason && ((currentDetail.resumePositionSec > 0 && currentCard.totalEpisodes > 1) || ep > 1) {
+                    titleText = "续播 第 \(ep) 集"
+                } else if isResumeSeason && currentDetail.resumePositionSec > 0 {
+                    titleText = "续播 \(MediaFormat.clock(currentDetail.resumePositionSec))"
+                } else {
+                    titleText = "开始观看"
+                }
             }
         }
 
         var config = primaryActionButton.configuration
-        config?.baseBackgroundColor = moodTheme.actionAccent
+        config?.baseBackgroundColor = isUpcoming ? UIColor(white: 1.0, alpha: 0.18) : moodTheme.actionAccent
         config?.image = UIImage(
             systemName: symbolName,
             withConfiguration: UIImage.SymbolConfiguration(pointSize: 13.5, weight: .semibold)
@@ -1569,7 +1687,13 @@ final class MediaDetailViewController: UIViewController {
     }
 
     private func updateSynopsisContent() {
-        let text = activeSeason?.description ?? detail.description
+        let loadedDesc = activeSeasonDetail.description
+        let text: String
+        if !loadedDesc.isEmpty {
+            text = loadedDesc
+        } else {
+            text = activeSeason?.description ?? detail.description
+        }
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineSpacing = 5.0
         synopsisLabel.numberOfLines = isSynopsisExpanded ? 0 : 3
@@ -1941,7 +2065,8 @@ final class MediaDetailViewController: UIViewController {
                     badgeText: "原著小说",
                     badgeFill: UIColor(hex: 0xE7AD3E),
                     badgeInk: UIColor(hex: 0x1E1404),
-                    bookStyle: true
+                    bookStyle: true,
+                    coverURL: novel.coverURL
                 )
             case .season(_, let season):
                 let seasonTag = season.seasonNumber > 0 ? "第 \(season.seasonNumber) 季" : season.label
@@ -1953,7 +2078,8 @@ final class MediaDetailViewController: UIViewController {
                     badgeText: seasonTag,
                     badgeFill: UIColor(white: 0.0, alpha: 0.62),
                     badgeInk: .white,
-                    bookStyle: false
+                    bookStyle: false,
+                    coverURL: nil
                 )
             case .relatedCard(let relatedCard):
                 let scoreBadge = relatedCard.score.isEmpty ? nil : "\(relatedCard.score)分"
@@ -1965,7 +2091,8 @@ final class MediaDetailViewController: UIViewController {
                     badgeText: scoreBadge,
                     badgeFill: UIColor(white: 0.0, alpha: 0.60),
                     badgeInk: UIColor(hex: 0xFFD26A),
-                    bookStyle: relatedCard.source == .fanqie
+                    bookStyle: relatedCard.source == .fanqie,
+                    coverURL: relatedCard.coverURL
                 )
             }
 
@@ -2030,41 +2157,31 @@ final class MediaDetailViewController: UIViewController {
     // MARK: - Playback Routing
 
     private func launchEpisode(at index: Int) {
-        store.recordHistory(card)
-        switch card.source {
-        case .hongguo:
-            router.openDramaBinge(card: card, episodeIndex: index, from: self)
-        case .fanqie:
-            router.openNovelReader(book: card, chapterIndex: index, from: self)
-        case .ximalaya:
-            store.startAudio(from: card)
-            if let playlistCount = store.activeAudio?.playlist.count, playlistCount > 0 {
-                let safeIdx = min(max(0, index), playlistCount - 1)
-                store.selectAudioEpisode(index: safeIdx)
-            }
-            router.openAudioPlayer(from: self)
-        case .douyin, .tiktok:
-            let feed = [card] + detail.related
-            router.openShortFeed(items: feed, startIndex: 0, from: self)
-        default:
-            router.openLongPlayer(card: card, episodeIndex: index, multiLive: card.isLive, from: self)
+        if let season = activeSeason, season.isUpcoming {
+            ToastPresenter.show("「\(season.label)」暂未上线", in: self)
+            return
         }
+        let targetCard = activeSeasonCard
+        router.play(
+            targetCard, episodeIndex: index, playlist: [targetCard] + detail.related,
+            detail: isDetailLoaded ? activeSeasonDetail : nil, from: self
+        )
     }
 
     private func selectSeason(at index: Int, scrollToTop: Bool) {
         guard detail.seasons.indices.contains(index) else { return }
         let changed = index != selectedSeasonIndex
         selectedSeasonIndex = index
+        let season = detail.seasons[index]
         if changed {
             isSynopsisExpanded = false
             isReversedOrder = false
-            if index == detail.activeSeasonIndex && detail.resumeEpisodeIndex >= 30 {
-                selectedRangeIndex = detail.resumeEpisodeIndex / 30
-            } else {
-                selectedRangeIndex = 0
-            }
+            let cached = !season.seriesId.isEmpty ? loadedSeasonDetails[season.seriesId] : nil
+            let resumeEp = cached?.resumeEpisodeIndex ?? (index == detail.activeSeasonIndex ? detail.resumeEpisodeIndex : 0)
+            selectedRangeIndex = resumeEp >= 30 ? resumeEp / 30 : 0
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
             applyActiveSeason(animated: true)
+            loadSeasonDetailIfNeeded(for: season, at: index)
 
             if seasonTabViews.indices.contains(index) {
                 let targetFrame = seasonTabViews[index].frame.insetBy(dx: -16, dy: 0)
@@ -2101,15 +2218,27 @@ final class MediaDetailViewController: UIViewController {
         present(activity, animated: true)
     }
 
+    /// Follows the uploader in the platform account; the button flips at once and back on a refusal.
     @objc private func didTapStudioFollow() {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        isStudioFollowed.toggle()
+        let wanted = !isStudioFollowed
+        isStudioFollowed = wanted
         refreshStudioFollowState()
         refreshMoreMenu()
-        ToastPresenter.show(
-            isStudioFollowed ? "已关注 \(resolvedStudioName)" : "已取消关注 \(resolvedStudioName)",
-            in: self
-        )
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                self.isStudioFollowed = try await self.store.setFollowing(
+                    wanted, source: self.card.source, id: self.card.id, authorId: self.card.authorId
+                )
+                ToastPresenter.show(wanted ? "已关注 \(self.resolvedStudioName)" : "已取消关注 \(self.resolvedStudioName)", in: self)
+            } catch {
+                self.isStudioFollowed = !wanted
+                ToastPresenter.show("关注失败：\(error.localizedDescription)", in: self)
+            }
+            self.refreshStudioFollowState()
+            self.refreshMoreMenu()
+        }
     }
 
     @objc private func didTapSeasonTab(_ sender: UIControl) {
@@ -2128,14 +2257,44 @@ final class MediaDetailViewController: UIViewController {
         launchEpisode(at: startIndex)
     }
 
+    /// Video and audio a player opens can be downloaded; live rooms and novels cannot.
+    private var canDownload: Bool {
+        !store.usesMockData && !card.isLive && card.source != .live && card.source != .fanqie
+    }
+
+    /// Queues the episode the primary button would play (POST /api/v1/downloads).
+    @objc private func didTapDownload() {
+        let route = detail.routes.first { $0.id == detail.resumeRouteId } ?? detail.routes.first
+        let index = detail.resumeEpisodeIndex
+        let episodeId = route?.episodes.first { $0.index == index }?.id ?? ""
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await self.store.enqueueDownload(for: self.card, episodeIndex: index, episodeId: episodeId, routeId: route?.id ?? "")
+                ToastPresenter.show("已加入离线下载", in: self)
+            } catch {
+                ToastPresenter.show("下载失败：\(PlaybackEngine.message(for: error))", in: self)
+            }
+        }
+    }
+
+    /// Collects in the platform account (POST /api/v1/play/interact); rolls back with a toast on a refusal.
     @objc private func didTapCollect() {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        let nowCollected = store.toggleCollection(card)
-        refreshCollectState()
+        let wanted = !store.isCollected(card)
         let actionWord = card.source == .fanqie
             ? "书架"
             : ((card.source == .hongguo || card.source == .renren || !detail.seasons.isEmpty) ? "追剧列表" : "收藏")
-        ToastPresenter.show(nowCollected ? "已加入\(actionWord)" : "已移出\(actionWord)", in: self)
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await self.store.setCollectedRemotely(wanted, card: self.card)
+                ToastPresenter.show(wanted ? "已加入\(actionWord)" : "已移出\(actionWord)", in: self)
+            } catch {
+                ToastPresenter.show("操作失败：\(error.localizedDescription)", in: self)
+            }
+            self.refreshCollectState()
+        }
     }
 
     @objc private func didTapOriginalNovel() {
@@ -2192,7 +2351,7 @@ final class MediaDetailViewController: UIViewController {
         case .season(let idx, _):
             selectSeason(at: idx, scrollToTop: true)
         case .relatedCard(let relatedCard):
-            router.openDetail(for: relatedCard, from: self)
+            router.openCard(relatedCard, playlist: [], from: self)
         }
     }
 
@@ -2624,19 +2783,15 @@ private final class RelatedPosterCardView: UIControl {
         badgeText: String?,
         badgeFill: UIColor,
         badgeInk: UIColor,
-        bookStyle: Bool
+        bookStyle: Bool,
+        coverURL: URL?
     ) {
         artworkView.configure(
             mood: mood,
             monogram: monogram,
-            topLeftText: nil,
-            topLeftAccent: nil,
-            topRightText: nil,
-            bottomRightText: nil,
-            progress: 0,
-            progressAccent: nil,
             bookStyle: bookStyle,
-            showBottomScrim: false
+            showBottomScrim: false,
+            coverURL: coverURL
         )
         titleLabel.text = title
         subtitleLabel.text = subtitle
@@ -2648,5 +2803,50 @@ private final class RelatedPosterCardView: UIControl {
         } else {
             badgeContainer.isHidden = true
         }
+    }
+}
+
+/// The detail's loading spinner, or its failure with 重试; collapses once the detail is in.
+@MainActor
+private final class DetailLoadStatusView: UIStackView {
+    var onRetry: (() -> Void)?
+    private let spinner = UIActivityIndicatorView(style: .medium)
+    private let messageLabel = UILabel()
+    private let retryButton = UIButton(type: .system)
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        axis = .vertical
+        alignment = .center
+        spacing = 10
+        spinner.color = UIColor(white: 1.0, alpha: 0.7)
+        messageLabel.font = .systemFont(ofSize: 13.5, weight: .medium)
+        messageLabel.textColor = UIColor(white: 1.0, alpha: 0.7)
+        messageLabel.numberOfLines = 0
+        messageLabel.textAlignment = .center
+        var config = UIButton.Configuration.tinted()
+        config.cornerStyle = .capsule
+        config.title = "重试"
+        config.baseForegroundColor = .white
+        retryButton.configuration = config
+        retryButton.addAction(UIAction { [weak self] _ in self?.onRetry?() }, for: .touchUpInside)
+        addArrangedSubview(spinner)
+        addArrangedSubview(messageLabel)
+        addArrangedSubview(retryButton)
+        isHidden = true
+    }
+
+    required init(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    /// Neither loading nor a message hides the row.
+    func configure(loading: Bool, message: String?) {
+        isHidden = !loading && message == nil
+        spinner.isHidden = !loading
+        if loading { spinner.startAnimating() } else { spinner.stopAnimating() }
+        messageLabel.text = message
+        messageLabel.isHidden = message == nil
+        retryButton.isHidden = message == nil
     }
 }
