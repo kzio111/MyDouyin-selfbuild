@@ -20,6 +20,7 @@ public final class Cfg {
     public static final String K_DECODER = "show_decoder";
     public static final String K_COMPACT = "compact";
     public static final String K_UNIT_MB = "unit_mbs";
+    public static final String K_FPS = "fps_meter";
 
     private static volatile Snap snap = Snap.DEFAULTS;
 
@@ -56,6 +57,10 @@ public final class Cfg {
         return snap.compact;
     }
 
+    /** true = count rendered frames for the measured fps (default). */
+    public static boolean showFps() {
+        return snap.fps;
+    }
     /** true = show MB/s, false (default) = show Mbps. */
     public static boolean unitMbs() {
         return snap.unitMbs;
@@ -72,14 +77,15 @@ public final class Cfg {
                     p.getBoolean(K_MEASURED, true),
                     p.getBoolean(K_DECODER, true),
                     p.getBoolean(K_COMPACT, false),
-                    p.getBoolean(K_UNIT_MB, false));
+                    p.getBoolean(K_UNIT_MB, false),
+                    p.getBoolean(K_FPS, true));
         } catch (Throwable ignored) {
             return Snap.DEFAULTS;
         }
     }
 
     private static final class Snap {
-        static final Snap DEFAULTS = new Snap(true, true, true, true, false, false);
+        static final Snap DEFAULTS = new Snap(true, true, true, true, false, false, true);
 
         final boolean enabled;
         final boolean codec;
@@ -87,15 +93,17 @@ public final class Cfg {
         final boolean decoder;
         final boolean compact;
         final boolean unitMbs;
+        final boolean fps;
 
         Snap(boolean enabled, boolean codec, boolean measured, boolean decoder, boolean compact,
-             boolean unitMbs) {
+             boolean unitMbs, boolean fps) {
             this.enabled = enabled;
             this.codec = codec;
             this.measured = measured;
             this.decoder = decoder;
             this.compact = compact;
             this.unitMbs = unitMbs;
+            this.fps = fps;
         }
     }
 }

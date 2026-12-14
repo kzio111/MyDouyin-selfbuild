@@ -223,7 +223,7 @@ public final class ProbeModule extends XposedModule {
                             Object self = chain.getThisObject();
                             Object index = chain.getArg(0);
                             Object render = chain.getArg(1);
-                            if (self instanceof MediaCodec
+                            if (Cfg.showFps() && self instanceof MediaCodec
                                     && index instanceof Integer && (Integer) index >= 0
                                     && Boolean.TRUE.equals(render)) {
                                 FpsMeter.get().onFrame((MediaCodec) self);

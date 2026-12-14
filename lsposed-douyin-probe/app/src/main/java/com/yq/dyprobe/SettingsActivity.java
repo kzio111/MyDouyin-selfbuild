@@ -48,6 +48,7 @@ public final class SettingsActivity extends Activity {
         addSwitch(column, Cfg.K_DECODER, true, "显示解码器", "硬解 / 软解与具体组件名");
         addSwitch(column, Cfg.K_COMPACT, false, "默认收起", "打开播放器时先显示成小胶囊");
         addSwitch(column, Cfg.K_UNIT_MB, false, "码率用 MB/s 显示", "默认 Mbps；也可以直接单击卡片切换");
+        addSwitch(column, Cfg.K_FPS, true, "统计实测帧率", "关闭后不再按帧计数，省一点每帧开销");
 
         TextView stepsTitle = text("使用步骤", 13f, 0xFFF2F7FF, true);
         LinearLayout.LayoutParams stepsTitleLp = wrap();

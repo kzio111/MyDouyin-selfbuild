@@ -123,7 +123,7 @@ public final class Hud {
     private void schedule() {
         ticking = true;
         main.removeCallbacks(ticker);
-        main.postDelayed(ticker, 500L);
+        main.postDelayed(ticker, 1000L);
     }
 
     public void attach(Activity activity) {
@@ -493,7 +493,7 @@ public final class Hud {
         int declared = f.bitrate;
         double bits = declared > 0 ? declared : measured;
         double fps = f.fps > 0 ? f.fps : FpsMeter.get().fps();
-        boolean fpsKnown = fps > 1;
+        boolean fpsKnown = Cfg.showFps() && fps > 1;
 
         if (bitrateMain != null) {
             if (bits > 0) {

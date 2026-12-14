@@ -40,13 +40,38 @@
 
 </div>
 
-> **二改说明（非官方版本）**
->
-> 本仓库是 [margbug01/MyDouyin](https://github.com/margbug01/MyDouyin) 的**修改版**，遵循上游的 **Apache License 2.0**。
-> 具体改动见 [MODIFICATIONS.md](MODIFICATIONS.md)：1080P/720P 优先 H.265、更新检测走上游镜像而下载走本仓库镜像、自建 GitHub Actions 构建与发版流程。
-> 本项目与上游作者无隶属关系，也未获其背书；使用中遇到的问题请提到本仓库的 Issues。
->
-> **配套 LSPosed 模块**：[`lsposed-douyin-probe/`](lsposed-douyin-probe/) 是一个独立模块，在 MyDouyin 播放器里叠加显示当前视频的分辨率、码率（Mbps/MB/s）、编码（H.264/H.265）与实测帧率；双击收起、单击切单位。下载见 Releases 里 `probe-` 开头的版本。
+# MyDouyin-selfbuild（第三方修改版）
+
+[MyDouyin](https://github.com/margbug01/MyDouyin) 的修改版：只自动构建 Android（电视/手机）的 **arm64-v8a** 安装包，并做了三处针对自己使用的改动。
+
+## 改了什么
+
+| 改动 | 说明 |
+| --- | --- |
+| **H.265 优先** | 1080P / 720P 档位不再只挑 H.264：有 HEVC 档位就优先 HEVC（省 25–45% 流量；解码器需要支持 HEVC） |
+| **自更新** | 每 6 小时检查上游版本；APK 从本仓库 Release 经 `gh-proxy.com` 镜像下载，SHA-256 校验用本仓库的 `SHA256SUMS-<版本>` |
+| **配套 LSPosed 模块** | [`lsposed-douyin-probe/`](lsposed-douyin-probe/)：在播放器里悬浮显示分辨率、码率（Mbps↔MB/s）、H.264/H.265、实测帧率 |
+
+## 下载与安装
+
+- 最新安装包在 [Releases](../../releases/latest)：`mydouyin-tv-<版本>-arm64-v8a.apk`（只有 arm64，适用于骁龙 8 至尊版等 64 位设备）。
+- 自编译签名与官方包不同：**第一次需要先卸载官方版** `dev.margbug.mydouyin.tv`（会丢一次登录态），之后可以一直覆盖升级。
+- 同目录的 `SHA256SUMS` / `SHA256SUMS-<版本>` 可用来校验下载完整性。
+
+## 自动构建
+
+- [`.github/workflows/selfbuild.yml`](.github/workflows/selfbuild.yml)：每 6 小时用 `git ls-remote` 比对上游 `main`；有更新则合并 → 重放 `tools/*.patch` → 测试（排除需要显示环境、以及依赖上游默认策略的包）→ 交叉编译 Go 内核（arm64）→ Gradle release APK → 发 Release。
+- 已启用 Gradle 与 Go build 缓存；APK 只编、只上传 arm64，单次构建约 5–8 分钟。
+- 手动触发：Actions → self-build → Run workflow（勾 `force` 可强制重编）。
+
+## 修改记录与许可
+
+改动清单与已知的其他衍生项目见 [MODIFICATIONS.md](MODIFICATIONS.md)。本仓库遵循上游 **Apache License 2.0**，保留上游 `LICENSE` / `NOTICE`；是**非官方版本**，与上游作者无隶属关系，问题请提本仓库 Issues。
+
+---
+
+## 以下为上游原始说明
+
 
 
 MyDouyin 基于 Go 与 [MyGo](https://github.com/egoist/mygo) 构建，在一个轻量原生窗口内集成 **抖音、红果短剧、TikTok、哔哩哔哩、YouTube、人人视频、TVBox 影视、番茄小说、四平台聚合直播、喜马拉雅** 十种模式与按需扩展的 **插件市场**。无需 Electron、安卓模拟器、FFmpeg 或 Node / Deno / yt-dlp，视频直走系统硬件解码管线，国内平台直连与海外代理自动隔离。
