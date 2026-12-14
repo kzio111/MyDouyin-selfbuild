@@ -74,12 +74,15 @@ jobs:
           fi
           # Another run or a local push may have moved main while we were merging;
           # rebase our commit onto the current tip and retry before giving up.
+          pushed=0
           for attempt in 1 2 3; do
-            if git push; then break; fi
+            if git push; then pushed=1; break; fi
             git fetch origin "$UPSTREAM_BRANCH"
-            git rebase FETCH_HEAD || { git rebase --abort; exit 1; }
-            [ "$attempt" = 3 ] && exit 1
+            git rebase FETCH_HEAD || { git rebase --abort; break; }
           done
+          if [ "$pushed" != 1 ]; then
+            echo "::warning::could not push the merge commit; building from the merged tree anyway"
+          fi
 
       - name: Skip when nothing changed
         if: steps.detect.outputs.changed != 'true' && !inputs.force
@@ -213,5 +216,6 @@ jobs:
               --notes "upstream ${{ steps.detect.outputs.sha }}" \
               --latest
           fi
+
 
 
