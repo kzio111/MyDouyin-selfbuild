@@ -4,7 +4,7 @@ name: self-build
 # and builds a signed TV APK. Detection uses `git ls-remote` (no API quota).
 on:
   schedule:
-    - cron: '30 19 * * *' # 03:30 Asia/Shanghai, daily
+    - cron: '30 */6 * * *' # 02:30 / 08:30 / 14:30 / 20:30 Asia/Shanghai
   workflow_dispatch:
     inputs:
       force:
@@ -58,8 +58,20 @@ jobs:
           git fetch --no-tags "$UPSTREAM" "$UPSTREAM_BRANCH"
           git merge --no-edit FETCH_HEAD
           bash tools/apply-hevc-patch.sh
-          git add -A
-          git commit -m "sync upstream $(echo ${{ steps.detect.outputs.sha }} | cut -c1-12) + prefer-hevc" || true
+          if git rev-parse -q --verify HEAD^2 >/dev/null; then
+            # GITHUB_TOKEN may not add or update files under .github/workflows, and upstream
+            # touches its own workflows regularly. Keep our copies in the merge commit so the
+            # push carries no workflow changes at all.
+            git rm -r --cached -q .github/workflows || true
+            git checkout HEAD^1 -- .github/workflows
+            git clean -fdq .github/workflows || true
+            git add -A .github/workflows
+            git add -A
+            git commit --amend --no-edit
+          else
+            git add -A
+            git commit -m "sync upstream $(echo ${{ steps.detect.outputs.sha }} | cut -c1-12) + local patches" || true
+          fi
           git push
 
       - name: Skip when nothing changed
