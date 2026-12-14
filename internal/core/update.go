@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"sort"
 	"fmt"
 	"io"
 	"net/http"
@@ -38,6 +39,88 @@ var releaseFallback = "https://github.com/kzio111/MyDouyin-selfbuild/releases/la
 // newest version (it is directly reachable and not cached); the APK always comes from
 // this fork's own release.
 var upstreamUpdateBase = "https://dl.imclawd.tech/mydouyin/"
+
+// releaseBases lists every place this fork's release files live, best first.
+func releaseBases() []string {
+	bases := []string{releaseBase, releaseFallback}
+	for _, extra := range []string{
+		"https://ghproxy.net/https://github.com/kzio111/MyDouyin-selfbuild/releases/latest/download/",
+	} {
+		dup := false
+		for _, have := range bases {
+			if have == extra {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			bases = append(bases, extra)
+		}
+	}
+	return bases
+}
+
+var (
+	releaseOrderMu sync.Mutex
+	releaseOrder   []string
+)
+
+// releaseBasesOrdered returns the bases in the order the last probe measured.
+func releaseBasesOrdered() []string {
+	releaseOrderMu.Lock()
+	defer releaseOrderMu.Unlock()
+	if len(releaseOrder) == 0 {
+		return releaseBases()
+	}
+	return append([]string(nil), releaseOrder...)
+}
+
+// rankReleaseBases probes every base with a tiny request and remembers the fastest
+// first. A source that fails the probe stays at the end as a last resort.
+func rankReleaseBases(ctx context.Context, name string) []string {
+	bases := releaseBases()
+	type timed struct {
+		base string
+		wait time.Duration
+	}
+	ch := make(chan timed, len(bases))
+	for _, base := range bases {
+		go func(base string) {
+			pctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			defer cancel()
+			req, err := http.NewRequestWithContext(pctx, http.MethodGet, base+name, nil)
+			if err != nil {
+				ch <- timed{base, time.Hour}
+				return
+			}
+			start := time.Now()
+			resp, err := updateClient.Do(req)
+			if err != nil {
+				ch <- timed{base, time.Hour}
+				return
+			}
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				ch <- timed{base, time.Hour}
+				return
+			}
+			ch <- timed{base, time.Since(start)}
+		}(base)
+	}
+	got := make([]timed, 0, len(bases))
+	for range bases {
+		got = append(got, <-ch)
+	}
+	sort.SliceStable(got, func(i, j int) bool { return got[i].wait < got[j].wait })
+	out := make([]string, 0, len(got))
+	for _, t := range got {
+		out = append(out, t.base)
+	}
+	releaseOrderMu.Lock()
+	releaseOrder = out
+	releaseOrderMu.Unlock()
+	return out
+}
 
 var updateProxy netproxy.Resolver
 
@@ -195,6 +278,61 @@ func releaseGetFrom(ctx context.Context, bases []string, name string) (*http.Res
 	return nil, lastErr
 }
 
+// releaseOpen fetches name from every release base at once and returns the first
+// successful response; the other attempts are cancelled. Used for the APK so one slow
+// mirror cannot hold the whole update hostage.
+func releaseOpen(ctx context.Context, name string) (*http.Response, error) {
+	bases := releaseBasesOrdered()
+	type result struct {
+		idx  int
+		resp *http.Response
+		err  error
+	}
+	results := make(chan result, len(bases))
+	cancels := make([]context.CancelFunc, len(bases))
+	for i, base := range bases {
+		actx, cancel := context.WithCancel(ctx)
+		cancels[i] = cancel
+		go func(i int, base string) {
+			req, err := http.NewRequestWithContext(actx, http.MethodGet, base+name, nil)
+			if err != nil {
+				results <- result{idx: i, err: err}
+				return
+			}
+			resp, err := updateClient.Do(req)
+			if err != nil {
+				results <- result{idx: i, err: err}
+				return
+			}
+			if resp.StatusCode != http.StatusOK {
+				resp.Body.Close()
+				results <- result{idx: i, err: fmt.Errorf("%s：HTTP %d", name, resp.StatusCode)}
+				return
+			}
+			results <- result{idx: i, resp: resp}
+		}(i, base)
+	}
+	var lastErr error
+	for i := 0; i < len(bases); i++ {
+		r := <-results
+		if r.resp != nil {
+			for j, cancel := range cancels {
+				if j != r.idx {
+					cancel()
+				}
+			}
+			return r.resp, nil
+		}
+		if r.err != nil {
+			lastErr = r.err
+		}
+	}
+	for _, cancel := range cancels {
+		cancel()
+	}
+	return nil, lastErr
+}
+
 // releaseGet fetches a file of this fork's own release: mirror first, GitHub direct second.
 func releaseGet(ctx context.Context, name string) (*http.Response, error) {
 	return releaseGetFrom(ctx, []string{releaseBase, releaseFallback}, name)
@@ -250,6 +388,9 @@ func (c *Core) checkUpdate(r *http.Request) (any, error) {
 			out.Asset = ""
 		} else {
 			sums = our
+		}
+		if out.Newer {
+			rankReleaseBases(ctx, "SHA256SUMS-"+latest)
 		}
 		notesCtx, notesCancel := context.WithTimeout(r.Context(), 12*time.Second)
 		out.Notes = releaseNotes(notesCtx, latest)
@@ -361,7 +502,7 @@ func downloadAPK(ctx context.Context, root, dir, asset, sum string, progress fun
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
-	resp, err := releaseGet(ctx, asset)
+	resp, err := releaseOpen(ctx, asset)
 	if err != nil {
 		return "", fmt.Errorf("下载失败：%w", err)
 	}
