@@ -34,6 +34,11 @@ var releaseBase = "https://gh-proxy.com/https://github.com/kzio111/MyDouyin-self
 // path, so a manifest can lag one release until its cache expires.
 var releaseFallback = "https://github.com/kzio111/MyDouyin-selfbuild/releases/latest/download/"
 
+// upstreamUpdateBase is the official download mirror. It is used only to discover the
+// newest version (it is directly reachable and not cached); the APK always comes from
+// this fork's own release.
+var upstreamUpdateBase = "https://dl.imclawd.tech/mydouyin/"
+
 var updateProxy netproxy.Resolver
 
 var updateClient = &http.Client{Transport: netproxy.WithReleaseMirror(netproxy.NewTransport(updateProxy.Proxy))}
@@ -166,9 +171,9 @@ func parseSums(r io.Reader) map[string]string {
 	return out
 }
 
-func releaseGet(ctx context.Context, name string) (*http.Response, error) {
+func releaseGetFrom(ctx context.Context, bases []string, name string) (*http.Response, error) {
 	var lastErr error
-	for _, base := range []string{releaseBase, releaseFallback} {
+	for _, base := range bases {
 		if base == "" {
 			continue
 		}
@@ -190,12 +195,19 @@ func releaseGet(ctx context.Context, name string) (*http.Response, error) {
 	return nil, lastErr
 }
 
+// releaseGet fetches a file of this fork's own release: mirror first, GitHub direct second.
+func releaseGet(ctx context.Context, name string) (*http.Response, error) {
+	return releaseGetFrom(ctx, []string{releaseBase, releaseFallback}, name)
+}
+
 // checkUpdate is GET /api/v1/update?abis=arm64-v8a,armeabi-v7a.
 func (c *Core) checkUpdate(r *http.Request) (any, error) {
 	_ = updateProxy.Set(c.env.settings.Get().ProxyURL)
 	ctx, cancel := context.WithTimeout(r.Context(), 40*time.Second)
 	defer cancel()
-	resp, err := releaseGet(ctx, "SHA256SUMS")
+	// The upstream mirror is the reachable source of the latest version; the APK and its
+	// hash come from this fork's own release below.
+	resp, err := releaseGetFrom(ctx, []string{upstreamUpdateBase, releaseBase}, "SHA256SUMS")
 	if err != nil {
 		return nil, ErrUpstream(fmt.Errorf("连不上更新服务器：%w", err))
 	}
@@ -217,9 +229,34 @@ func (c *Core) checkUpdate(r *http.Request) (any, error) {
 			}
 		}
 		out.Asset = pickTVAsset(sums, latest, legacy, abis)
+		// Upstream's hash does not match this fork's re-signed APK. Take the hash from
+		// our own release: the versioned manifest has a unique URL (never cached stale),
+		// the plain manifest is the fallback.
+		our := map[string]string{}
+		if m, err := releaseGetFrom(ctx, []string{releaseBase, releaseFallback}, "SHA256SUMS-"+latest); err == nil {
+			our = parseSums(m.Body)
+			m.Body.Close()
+		}
+		if our[out.Asset] == "" {
+			if m, err := releaseGet(ctx, "SHA256SUMS"); err == nil {
+				our = parseSums(m.Body)
+				m.Body.Close()
+			}
+		}
+		if our[out.Asset] == "" {
+			// Upstream released but this fork's build has not landed yet; report up to
+			// date until the next check instead of failing the whole update screen.
+			out.Newer = false
+			out.Asset = ""
+		} else {
+			sums = our
+		}
 		notesCtx, notesCancel := context.WithTimeout(r.Context(), 12*time.Second)
 		out.Notes = releaseNotes(notesCtx, latest)
 		notesCancel()
+	}
+	if !out.Newer {
+		sums = map[string]string{} // never let a download use upstream's hashes
 	}
 	c.update.mu.Lock()
 	c.update.sums = sums
@@ -230,7 +267,7 @@ func (c *Core) checkUpdate(r *http.Request) (any, error) {
 // releaseNotes are the release's notes, from a desktop update manifest of
 // the same version; none when it cannot be read.
 func releaseNotes(ctx context.Context, version string) string {
-	resp, err := releaseGet(ctx, "update-linux-amd64.json")
+	resp, err := releaseGetFrom(ctx, []string{upstreamUpdateBase, releaseBase}, "update-linux-amd64.json")
 	if err != nil {
 		return ""
 	}

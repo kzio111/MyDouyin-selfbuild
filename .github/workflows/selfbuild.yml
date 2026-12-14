@@ -177,6 +177,10 @@ jobs:
           [ -n "$apk" ] || { echo 'no arm64-v8a APK produced' >&2; exit 1; }
           cp "$apk" out/
           grep -E 'mydouyin-tv(-api22)?-.*-arm64-v8a\.apk$' build/dist/SHA256SUMS > out/SHA256SUMS
+          # The app fetches SHA256SUMS-<version> first: a per-release URL cannot be served
+          # stale by the mirror's path cache.
+          ver=$(basename "$apk" | sed -E 's/^mydouyin-tv-(.*)-arm64-v8a\.apk$/\1/')
+          cp out/SHA256SUMS "out/SHA256SUMS-$ver"
           cat out/SHA256SUMS
           ls -l out
 
@@ -202,3 +206,4 @@ jobs:
               --notes "upstream ${{ steps.detect.outputs.sha }}" \
               --latest
           fi
+
