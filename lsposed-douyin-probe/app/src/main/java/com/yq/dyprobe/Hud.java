@@ -27,8 +27,8 @@ import java.util.Locale;
  * Compact playback HUD.
  *
  * <p>Expanded: a 216dp-wide card with a hairline divider — title + codec chip, resolution +
- * quality chip, bitrate (primary unit) with a small secondary line (other unit + fps), decoder.
- * Collapsed: a slim pill showing quality · bitrate (· fps).</p>
+ * quality chip, bitrate (primary unit) with a small secondary line (other unit), decoder.
+ * Collapsed: a slim pill showing quality · bitrate.</p>
  *
  * <p>Single tap switches Mbps ↔ MB/s, double tap collapses/expands, drag moves, long press hides
  * until the next resume; a double DPAD_CENTER press does the same as a double tap on TV.</p>
@@ -492,9 +492,6 @@ public final class Hud {
         double measured = probe.throughput().bps();
         int declared = f.bitrate;
         double bits = declared > 0 ? declared : measured;
-        double fps = f.fps > 0 ? f.fps : FpsMeter.get().fps();
-        boolean fpsKnown = Cfg.showFps() && fps > 1;
-
         if (bitrateMain != null) {
             if (bits > 0) {
                 bitrateMain.setText(mbs
@@ -503,14 +500,10 @@ public final class Hud {
                 String other = mbs
                         ? String.format(Locale.US, "%.2f Mbps", bits / 1_000_000d)
                         : String.format(Locale.US, "%.2f MB/s", bits / 8_000_000d);
-                bitrateSub.setText(fpsKnown
-                        ? String.format(Locale.US, "%s · %.0f fps", other, fps)
-                        : other);
+                bitrateSub.setText(other);
             } else {
                 bitrateMain.setText("—");
-                bitrateSub.setText(fpsKnown
-                        ? String.format(Locale.US, "%.0f fps", fps)
-                        : "等待数据");
+                bitrateSub.setText("等待数据");
             }
         }
 
@@ -531,8 +524,7 @@ public final class Hud {
                         ? String.format(Locale.US, "%.1fMB/s", bits / 8_000_000d)
                         : String.format(Locale.US, "%.1fMbps", bits / 1_000_000d))
                         : "—";
-                String fpsPart = fpsKnown ? String.format(Locale.US, " · %.0ffps", fps) : "";
-                pillText.setText(sizeLabel + " · " + rate + fpsPart);
+                pillText.setText(sizeLabel + " · " + rate);
             }
         }
     }

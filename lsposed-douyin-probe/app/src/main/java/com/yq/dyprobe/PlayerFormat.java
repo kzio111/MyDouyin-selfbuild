@@ -33,7 +33,6 @@ public final class PlayerFormat {
                     width,
                     height,
                     integer(format, "bitrate"),
-                    number(format, "frameRate"),
                     mime,
                     text(format, "codecs"),
                     gear);

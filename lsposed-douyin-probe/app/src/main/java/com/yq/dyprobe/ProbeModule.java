@@ -60,7 +60,6 @@ public final class ProbeModule extends XposedModule {
         hookInstrumentation();
         hookViewRootKey();
         hookCodecConfigure();
-        hookCodecOutput();
         hookCodecRelease();
         hookFormatConstructors(loader, "com.google.android.exoplayer2.Format");
         hookFormatConstructors(loader, "androidx.media3.common.Format");
@@ -207,37 +206,6 @@ public final class ProbeModule extends XposedModule {
     }
 
     /**
-     * Counts rendered video frames. {@code releaseOutputBuffer(index, true)} is the one call every
-     * Media3/ExoPlayer decode path makes, in both sync and async modes, so this is more reliable
-     * than hooking {@code dequeueOutputBuffer}.
-     */
-    private void hookCodecOutput() {
-        try {
-            Method release = MediaCodec.class.getDeclaredMethod(
-                    "releaseOutputBuffer", int.class, boolean.class);
-            hook(release)
-                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                    .intercept(chain -> {
-                        Object result = chain.proceed();
-                        try {
-                            Object self = chain.getThisObject();
-                            Object index = chain.getArg(0);
-                            Object render = chain.getArg(1);
-                            if (Cfg.showFps() && self instanceof MediaCodec
-                                    && index instanceof Integer && (Integer) index >= 0
-                                    && Boolean.TRUE.equals(render)) {
-                                FpsMeter.get().onFrame((MediaCodec) self);
-                            }
-                        } catch (Throwable ignored) {
-                        }
-                        return result;
-                    });
-        } catch (Throwable t) {
-            log(Log.WARN, TAG, "MediaCodec.releaseOutputBuffer hook failed", t);
-        }
-    }
-
-    /**
      * Media3/ExoPlayer releases its MediaCodecs when the player screen closes; that is the signal
      * to clear the HUD instead of leaving the previous clip's numbers on screen.
      */
@@ -250,7 +218,7 @@ public final class ProbeModule extends XposedModule {
                         Object self = chain.getThisObject();
                         Object result = chain.proceed();
                         try {
-                            if (self instanceof MediaCodec && FpsMeter.get().isVideo((MediaCodec) self)) {
+                            if (self instanceof MediaCodec && Probe.get().isVideoCodec((MediaCodec) self)) {
                                 Probe.get().onVideoCodecReleased();
                             }
                         } catch (Throwable ignored) {

@@ -10,6 +10,20 @@ public final class Probe {
 
     private final Facts facts = new Facts();
     private final Throughput throughput = new Throughput();
+
+    private final java.util.Map<MediaCodec, Boolean> videoCodecs =
+            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<MediaCodec, Boolean>());
+
+    /** Remembers which MediaCodec instances decode video, so release() can clear the HUD. */
+    public void markVideoCodec(MediaCodec codec) {
+        if (codec != null) {
+            videoCodecs.put(codec, Boolean.TRUE);
+        }
+    }
+
+    public boolean isVideoCodec(MediaCodec codec) {
+        return codec != null && videoCodecs.containsKey(codec);
+    }
     private final Object idleLock = new Object();
     private boolean idle = true;
     private long idleSince = SystemClock.elapsedRealtime();
@@ -54,7 +68,6 @@ public final class Probe {
             idle = true;
             idleSince = SystemClock.elapsedRealtime();
         }
-        FpsMeter.get().reset();
         throughput.reset();
     }
 
@@ -82,7 +95,6 @@ public final class Probe {
                 h = cropBottom - cropTop + 1;
             }
 
-            int fps = integer(format, MediaFormat.KEY_FRAME_RATE, 0);
             int declared = integer(format, MediaFormat.KEY_BIT_RATE, 0);
             String name = null;
             try {
@@ -107,9 +119,6 @@ public final class Probe {
             if (h > 0) {
                 facts.height = h;
             }
-            if (fps > 0) {
-                facts.fps = fps;
-            }
             if (declared > 0) {
                 facts.bitrate = declared;
                 facts.source = "MediaCodec";
@@ -118,7 +127,7 @@ public final class Probe {
                 facts.mime = mime;
             }
             if (Codec.isVideoMime(mime)) {
-                FpsMeter.get().markVideo(codec);
+                markVideoCodec(codec);
             }
             if (name != null && !name.isEmpty()) {
                 facts.decoder = name;
@@ -130,7 +139,7 @@ public final class Probe {
     }
 
     /** ExoPlayer / Media3 Format objects carry the declared bitrate when the source is a manifest. */
-    public synchronized void onPlayerFormat(int w, int h, int bitrate, int fps, String mime, String codecs, String gear) {
+    public synchronized void onPlayerFormat(int w, int h, int bitrate, String mime, String codecs, String gear) {
         try {
             if (w <= 0 || h <= 0) {
                 return;
@@ -145,9 +154,6 @@ public final class Probe {
             if (bitrate > 0) {
                 facts.bitrate = bitrate;
                 facts.source = "ExoPlayer";
-            }
-            if (fps > 0) {
-                facts.fps = fps;
             }
             if (mime != null && !mime.isEmpty()) {
                 facts.mime = mime;

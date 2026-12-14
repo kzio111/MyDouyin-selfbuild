@@ -1,6 +1,6 @@
 # MyDouyin 播放信息 · DouyinProbe
 
-LSPosed 模块，作用域是 **MyDouyin 的 Android 客户端**（`dev.margbug.mydouyin.tv`，含 API 22 的 `.legacy` 包），**不是抖音本体**。在这个第三方播放器里刷抖音视频时，一张 196dp 宽、约 112dp 高的紧凑卡片实时显示当前视频的**分辨率、码率（Mbps，可一键切 MB/s）、编码格式（H.264 / H.265）**，以及帧率和解码器（硬解 / 软解）。
+LSPosed 模块，作用域是 **MyDouyin 的 Android 客户端**（`dev.margbug.mydouyin.tv`，含 API 22 的 `.legacy` 包），**不是抖音本体**。在这个第三方播放器里刷抖音视频时，一张 196dp 宽、约 112dp 高的紧凑卡片实时显示当前视频的**分辨率、码率（Mbps，可一键切 MB/s）、编码格式（H.264 / H.265）**，以及解码器（硬解 / 软解）。
 
 基于 LSPosed 的**现代 Xposed API**（`io.github.libxposed:api:102.0.0`，`META-INF/xposed/java_init.list` 入口），不是老的 `XposedBridge` 写法。
 
@@ -26,7 +26,6 @@ MyDouyin 的 `tv/android` 是 Compose + **Media3 1.11.1 ExoPlayer**（`PlaybackC
 | --- | --- | --- |
 | 编码（H.264/H.265）、分辨率、解码器名 | `MediaCodec#configure(MediaFormat, Surface, MediaCrypto, int)`：`mime` / `width` / `height` / `crop-*` / `frame-rate` | 最高，系统层 |
 | 声明码率、`codecs` 串（avc1.640028、hvc1…） | `androidx.media3.common.Format`（以及旧 `com.google.android.exoplayer2.Format`）实例字段 | 高，HLS/DASH 有真实值 |
-| 帧率 | `Format.frameRate` / `MediaFormat` 的 `frame-rate`，缺失时用 `MediaCodec.releaseOutputBuffer(index, true)` 计数实测 | 双保险，都没有就不占位置 |
 | 引擎自报码率/宽高 | `com.ss.ttvideoengine.TTVideoEngine` / `model.VideoInfo` 同名 getter（存在才 hook） | 中，按类名探测 |
 | 实测速率（无声明值时） | `TrafficStats.getUidRxBytes` 差分 + EMA，500ms 采样 | 兜底，播放时基本等于视频下载速率 |
 
@@ -100,7 +99,7 @@ adb shell monkey -p dev.margbug.mydouyin.tv 1
 | 手势 | 作用 |
 | --- | --- |
 | 单击卡片 | 在 Mbps ↔ MB/s 之间切换主单位（模块 App 里也有「码率用 MB/s 显示」开关） |
-| 双击卡片 | 收起为小胶囊：`1080p · 4.12 Mbps · 30fps` |
+| 双击卡片 | 收起为小胶囊：`1080p · 4.12 Mbps` |
 | 双击胶囊 | 重新展开 |
 | 单指拖动 | 移动位置 |
 | 长按 | 本次会话隐藏，切页面 / 重开播放器恢复 |
@@ -108,17 +107,16 @@ adb shell monkey -p dev.margbug.mydouyin.tv 1
 
 卡片直接 `addView` 到播放器 Activity 的 `DecorView`，不需要悬浮窗权限；播放器的 `SurfaceView` 没有 `setZOrderOnTop`，所以卡片稳定压在视频上层。
 
-播放器的播放页像 B 站一样可以自由进出。退出播放页时 Media3 会 `release()` 掉 `MediaCodec`，模块挂在 `MediaCodec.release()` 上清空当前视频的所有数据（分辨率/码率/编码/帧率），700ms 后自动隐藏卡片；再次进入任意视频、解码器重新 `configure` 时会立刻重新出现。这样就不会在列表页残留上一个视频的信息。
+播放器的播放页像 B 站一样可以自由进出。退出播放页时 Media3 会 `release()` 掉 `MediaCodec`，模块挂在 `MediaCodec.release()` 上清空当前视频的所有数据（分辨率/码率/编码），700ms 后自动隐藏卡片；再次进入任意视频、解码器重新 `configure` 时会立刻重新出现。这样就不会在列表页残留上一个视频的信息。
 
 ---
 
 ## 7. 卡片设计
 
-参照两套成熟范式做的紧凑版：Apple「灵动岛」的 **紧凑 / 展开两态**（收起只留一条 `画质 · 码率 · 帧率` 胶囊），以及 Material 3 filled card 的 **tonal surface + hairline 分隔 + 状态 chip**。
+参照两套成熟范式做的紧凑版：Apple「灵动岛」的 **紧凑 / 展开两态**（收起只留一条 `画质 · 码率` 胶囊），以及 Material 3 filled card 的 **tonal surface + hairline 分隔 + 状态 chip**。
 
-落地细节：196dp 固定宽、14dp 圆角、`#F2151B26 → #F2080B10` 纵向渐变、1dp 18% 白描边、8dp 阴影；顶部 28×2dp 青色→紫罗兰强调线；标题行右侧是编码 chip（H.264 绿 / H.265 蓝 / 未知灰）；分辨率 16sp 等宽粗体 + 档位 chip；1px hairline 之下是码率主值（11sp 等宽粗体）、副行（另一单位 + 实测帧率）、解码器、操作提示。整卡约 112dp 高，比首版（196dp 高 / 252dp 宽）小了一半多。
+落地细节：196dp 固定宽、14dp 圆角、`#F2151B26 → #F2080B10` 纵向渐变、1dp 18% 白描边、8dp 阴影；顶部 28×2dp 青色→紫罗兰强调线；标题行右侧是编码 chip（H.264 绿 / H.265 蓝 / 未知灰）；分辨率 16sp 等宽粗体 + 档位 chip；1px hairline 之下是码率主值（11sp 等宽粗体）、副行（另一单位）、解码器、操作提示。整卡约 112dp 高，比首版（196dp 高 / 252dp 宽）小了一半多。
 
-帧率拿不到时**不显示**（不给一行“—”占地方），只有 `Format.frameRate` 或解码输出计数有值时才出现在副行和胶囊里。
 
 ---
 

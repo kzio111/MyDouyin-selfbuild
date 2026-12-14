@@ -7,7 +7,6 @@ package com.yq.dyprobe;
 public final class Facts {
     public int width;
     public int height;
-    public int fps;
     public int bitrate;        // declared bitrate, 0 = unknown
     public String mime = "";   // video/avc, video/hevc, video/dolby-vision, video/av01 ...
     public String codecs = ""; // avc1.640028, hvc1.1.6.L120.90 ...
@@ -20,7 +19,6 @@ public final class Facts {
         Facts f = new Facts();
         f.width = width;
         f.height = height;
-        f.fps = fps;
         f.bitrate = bitrate;
         f.mime = mime;
         f.codecs = codecs;
@@ -39,7 +37,6 @@ public final class Facts {
     public void reset() {
         width = 0;
         height = 0;
-        fps = 0;
         bitrate = 0;
         mime = "";
         codecs = "";
