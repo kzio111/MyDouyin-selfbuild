@@ -4,7 +4,7 @@ name: self-build
 # and builds a signed TV APK. Detection uses `git ls-remote` (no API quota).
 on:
   schedule:
-    - cron: '30 */6 * * *' # 02:30 / 08:30 / 14:30 / 20:30 Asia/Shanghai
+    - cron: '30 */2 * * *' # every 2 hours, at :30 (08:30..06:30 Asia/Shanghai)
   workflow_dispatch:
     inputs:
       force:
@@ -14,6 +14,7 @@ on:
 
 permissions:
   contents: write
+  actions: write
 
 concurrency:
   group: self-build
@@ -232,7 +233,17 @@ jobs:
             gh release delete "$old" --yes --cleanup-tag || true
           done
 
-
-
-
+      - name: Prune old workflow runs
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          KEEP_ID: ${{ github.run_id }}
+        run: |
+          # Keep the Actions page clean: delete every finished run of self-build except this one.
+          gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/selfbuild.yml/runs?per_page=100" \
+            --jq ".workflow_runs[] | select(.status == \"completed\" and (.id | tostring) != \"${KEEP_ID}\") | .id" \
+            | while read -r id; do
+                [ -n "$id" ] || continue
+                gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/runs/$id" >/dev/null || true
+              done
 
