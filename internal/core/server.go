@@ -69,6 +69,8 @@ func (c *Core) routes() http.Handler {
 	mode("GET /api/v1/modes/{mode}/detail", c.detail)
 	mode("GET /api/v1/modes/{mode}/comments", c.comments)
 	mode("POST /api/v1/modes/{mode}/comments", c.postComment)
+	mode("POST /api/v1/modes/{mode}/comments/like", c.likeComment)
+	mode("GET /api/v1/modes/{mode}/emotes", c.emotes)
 	h("GET /api/v1/search", c.search)
 	mode("GET /api/v1/search/suggest", c.suggest)
 	h("DELETE /api/v1/search/recent", c.forgetSearch)
@@ -98,11 +100,16 @@ func (c *Core) routes() http.Handler {
 	mode("POST /api/v1/fanqie/progress", c.fqProgress)
 	mode("DELETE /api/v1/hongguo/reservations", c.hgDeleteReservation)
 	mode("POST /api/v1/hongguo/sync", c.hgSync)
+	mode("GET /api/v1/douyin/dms", c.dyDMInbox)
+	mode("GET /api/v1/douyin/dms/{id}", c.dyDMThread)
 	mode("GET /api/v1/auth/status", c.authStatus)
 	mode("POST /api/v1/auth/{mode}/qr/start", c.qrStart)
 	mode("GET /api/v1/auth/{mode}/qr/poll", c.qrPoll)
 	mode("POST /api/v1/auth/{mode}/import", c.authImport)
 	mode("POST /api/v1/auth/{mode}/logout", c.logout)
+	mode("GET /api/v1/auth/{mode}/accounts", c.accounts)
+	mode("POST /api/v1/auth/{mode}/accounts/{id}/switch", c.switchAccount)
+	mode("DELETE /api/v1/auth/{mode}/accounts/{id}", c.removeAccount)
 	h("GET /api/v1/settings", c.getSettings)
 	mode("PUT /api/v1/settings", c.putSettings)
 	h("POST /api/v1/native/proxy", c.nativeProxy)
@@ -113,6 +120,11 @@ func (c *Core) routes() http.Handler {
 	h("POST /api/v1/companion/sync", c.compSync)
 	h("POST /api/v1/companion/activate", c.compActivate)
 	h("DELETE /api/v1/companion/saved/{id}", c.compRemoveSaved)
+	h("GET /api/v1/webdav", c.getWebDAV)
+	h("PUT /api/v1/webdav", c.putWebDAV)
+	h("POST /api/v1/webdav/test", c.webdavTest)
+	h("POST /api/v1/webdav/upload", c.webdavUpload)
+	h("POST /api/v1/webdav/restore", c.webdavRestore)
 	mux.HandleFunc("GET /api/v1/events", c.ws(c.env.events.serve))
 	mux.HandleFunc("GET /api/v1/native/bridge", c.ws(c.env.bridge.serve))
 	return c.auth(mux)
@@ -212,13 +224,17 @@ func (c *Core) listModes(r *http.Request) (any, error) {
 }
 
 func (c *Core) channels(r *http.Request) (any, error) {
-	_, a, err := c.pathMode(r)
+	m, a, err := c.pathMode(r)
 	if err != nil {
 		return nil, err
 	}
 	chs, err := a.Channels(r.Context())
 	if err != nil {
 		return nil, err
+	}
+	if m == ModeDouyin {
+		// Every tab, hidden ones too, for 设置 to offer (#753).
+		return map[string]any{"channels": chs, "all": dyChannels}, nil
 	}
 	return map[string]any{"channels": chs}, nil
 }
@@ -285,6 +301,12 @@ func (c *Core) comments(r *http.Request) (any, error) {
 	if q.Get("id") == "" {
 		return nil, errBadRequest("缺少 id")
 	}
+	if replyID := strings.TrimSpace(q.Get("replyId")); replyID != "" {
+		if replier, ok := a.(commentReplier); ok {
+			return replier.CommentReplies(r.Context(), q.Get("id"), replyID, q.Get("cursor"))
+		}
+		return nil, ErrUnsupported("当前模式不支持展开二级回复")
+	}
 	return a.Comments(r.Context(), q.Get("id"), q.Get("cursor"))
 }
 
@@ -305,6 +327,45 @@ func (c *Core) postComment(r *http.Request) (any, error) {
 		return nil, errBadRequest("评论内容不能为空")
 	}
 	return a.PostComment(r.Context(), req)
+}
+
+func (c *Core) likeComment(r *http.Request) (any, error) {
+	_, a, err := c.pathMode(r)
+	if err != nil {
+		return nil, err
+	}
+	liker, ok := a.(commentLiker)
+	if !ok {
+		return nil, ErrUnsupported("当前模式不支持给评论点赞")
+	}
+	var req CommentLikeRequest
+	if err := decodeBody(r, &req); err != nil {
+		return nil, err
+	}
+	req.ID, req.CommentID = strings.TrimSpace(req.ID), strings.TrimSpace(req.CommentID)
+	if req.ID == "" || req.CommentID == "" {
+		return nil, errBadRequest("缺少 id 或 commentId")
+	}
+	if err := liker.LikeComment(r.Context(), req); err != nil {
+		return nil, err
+	}
+	return map[string]bool{"liked": req.Like}, nil
+}
+
+func (c *Core) emotes(r *http.Request) (any, error) {
+	_, a, err := c.pathMode(r)
+	if err != nil {
+		return nil, err
+	}
+	p, ok := a.(emoteProvider)
+	if !ok {
+		return nil, ErrUnsupported("当前模式没有表情面板")
+	}
+	pkgs, err := p.Emotes(r.Context())
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"packages": pkgs}, nil
 }
 
 const searchTimeout = 12 * time.Second
@@ -853,8 +914,66 @@ func (c *Core) logout(r *http.Request) (any, error) {
 	if err := a.Logout(r.Context()); err != nil {
 		return nil, err
 	}
-	c.env.events.Emit(EvAuthUpdated, map[string]any{"mode": m, "signedIn": false, "account": ""})
+	if _, ok := a.(accountSwitcher); ok { // another saved account may have taken over
+		c.emitAuth(r.Context(), m, a)
+	} else {
+		c.env.events.Emit(EvAuthUpdated, map[string]any{"mode": m, "signedIn": false, "account": ""})
+	}
 	return map[string]bool{"ok": true}, nil
+}
+
+func (c *Core) emitAuth(ctx context.Context, m Mode, a adapter) {
+	st := a.Auth(ctx)
+	c.env.events.Emit(EvAuthUpdated, map[string]any{"mode": m, "signedIn": st.SignedIn, "account": st.Account})
+}
+
+func (c *Core) accountMode(r *http.Request) (Mode, adapter, accountSwitcher, error) {
+	m, a, err := c.pathMode(r)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	as, ok := a.(accountSwitcher)
+	if !ok {
+		return "", nil, nil, ErrUnsupported("该平台不支持多账号")
+	}
+	return m, a, as, nil
+}
+
+// accountsResponse is GET /auth/{mode}/accounts, and what switching or
+// removing one leaves.
+type accountsResponse struct {
+	Accounts []SavedAccount `json:"accounts"`
+}
+
+func (c *Core) accounts(r *http.Request) (any, error) {
+	_, _, as, err := c.accountMode(r)
+	if err != nil {
+		return nil, err
+	}
+	return accountsResponse{Accounts: as.Accounts(r.Context())}, nil
+}
+
+func (c *Core) switchAccount(r *http.Request) (any, error) {
+	return c.changeAccount(r, accountSwitcher.SwitchAccount)
+}
+
+func (c *Core) removeAccount(r *http.Request) (any, error) {
+	return c.changeAccount(r, accountSwitcher.RemoveAccount)
+}
+
+func (c *Core) changeAccount(r *http.Request, change func(accountSwitcher, context.Context, string) error) (any, error) {
+	m, a, as, err := c.accountMode(r)
+	if err != nil {
+		return nil, err
+	}
+	before := a.Auth(r.Context())
+	if err := change(as, r.Context(), r.PathValue("id")); err != nil {
+		return nil, err
+	}
+	if a.Auth(r.Context()) != before { // removing a saved account that is not in use changes nothing
+		c.emitAuth(r.Context(), m, a)
+	}
+	return accountsResponse{Accounts: as.Accounts(r.Context())}, nil
 }
 
 func (c *Core) getSettings(*http.Request) (any, error) { return c.env.settings.Get(), nil }

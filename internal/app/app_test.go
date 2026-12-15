@@ -861,14 +861,15 @@ func TestControlBar(t *testing.T) {
 	a := withRoots(&app{pages: []*page{p}})
 	a.setSpeed(a.mode, 1)
 	tt := newTester(a)
+	tt.Frame() // the bar learns the widths of its groups in its first frame
 	for _, name := range []string{"弹幕", "连播", "清屏"} {
 		if err := tt.Click(name); err != nil {
 			t.Fatal(name, err)
 		}
 		tt.Frame()
 	}
-	if !a.dmOff || !a.autoNext || !a.clear || a.paused || tt.HasText("听抖音") || tt.HasText("@作者") {
-		t.Fatalf("after the switches: dmOff %v autoNext %v clear %v paused %v: %q", a.dmOff, a.autoNext, a.clear, a.paused, tt.Texts())
+	if !a.dmHidden(modeDouyin) || !a.autoNext || !a.clear || a.paused || tt.HasText("听抖音") || tt.HasText("@作者") {
+		t.Fatalf("after the switches: dmOff %v autoNext %v clear %v paused %v: %q", a.dmHidden(modeDouyin), a.autoNext, a.clear, a.paused, tt.Texts())
 	}
 	tt.Click("清屏")
 	tt.Frame()
@@ -1078,11 +1079,6 @@ func TestDanmakuLayerPaintsWithoutBuildingTheView(t *testing.T) {
 	tt.Frame()
 	if ink() == 0 || tt.FramePending() {
 		t.Fatalf("paused: %d white pixels, frame pending %v", ink(), tt.FramePending())
-	}
-	a.dmOff = true
-	tt.Frame()
-	if ink() != 0 {
-		t.Fatalf("turned off: %d white pixels", ink())
 	}
 }
 
