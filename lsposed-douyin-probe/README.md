@@ -28,9 +28,8 @@ MyDouyin 的 `tv/android` 是 Compose + **Media3 1.11.1 ExoPlayer**（`PlaybackC
 | 声明码率、`codecs` 串（avc1.640028、hvc1…） | `androidx.media3.common.Format`（以及旧 `com.google.android.exoplayer2.Format`）实例字段 | 高，HLS/DASH 有真实值 |
 | 实测码率 | MediaCodec.queueInputBuffer 的编码样本大小 ÷ 呈现时间跨度（码流裸数据，不含容器开销） | 最高，不依赖播放器类名 |
 | 引擎自报码率/宽高 | `com.ss.ttvideoengine.TTVideoEngine` / `model.VideoInfo` 同名 getter（存在才 hook） | 中，按类名探测 |
-| 实测速率（无声明值时） | `TrafficStats.getUidRxBytes` 差分 + EMA，500ms 采样 | 兜底，播放时基本等于视频下载速率 |
 
-抖音短视频多为 progressive MP4，容器和 `MediaFormat` 常不带 bitrate，所以有声明值显示精确值，没有则显示实测值 `3.87 Mbps`（不再加约等号前缀）。主数值按设置显示 **Mbps（默认）或 MB/s**，副行同时给另一个单位（1 MB/s = 8 Mbps）。界面把 **码率**（视频编码码率，优先用解码器输入样本实测，其次 `Format.bitrate`）与 **下载速度**（`TrafficStats` 实测网络接收速率）分成两行显示，不再互相顶替。
+抖音短视频多为 progressive MP4，容器和 `MediaFormat` 常不带 bitrate，所以码率以**解码器输入样本实测**为准（没有声明值也能出数）。界面只显示 **码率**（Mbps 或 MB/s，单击切换），不再显示下载速度。
 
 ---
 
@@ -56,8 +55,7 @@ DouyinProbe/
             ├── Probe.java          # 线程安全的事实聚合
             ├── Facts.java
             ├── PlayerFormat.java   # 反射读 Media3/ExoPlayer Format
-            ├── Throughput.java     # TrafficStats 实测速率（EMA）
-            ├── Codec.java          # MIME/codecs → H.264/H.265、软硬解
+                        ├── Codec.java          # MIME/codecs → H.264/H.265、软硬解
             ├── Cfg.java            # 与模块 App 共享设置（Remote Preferences）
             ├── Hud.java            # 悬浮卡片、双击/拖动/长按、遥控器连按
             └── SettingsActivity.java
@@ -132,7 +130,7 @@ adb shell monkey -p dev.margbug.mydouyin.tv 1
 
 **分辨率/编码有了，码率是「—」**
 
-流是 progressive MP4，没有声明码率；等 1–2 秒会出现 `≈ x.xx Mbps` 实测值。HLS/DASH 源一般直接显示精确值。
+码率来自 `MediaCodec.queueInputBuffer` 的编码样本实测，播约 1 秒后出数；没有可统计的样本时回退到 `Format.bitrate`，再没有就显示 `—`。
 
 **编码显示「未知」**
 
@@ -157,5 +155,5 @@ adb shell monkey -p dev.margbug.mydouyin.tv 1
 ## 10. 已知限制
 
 - 只覆盖应用内 ExoPlayer 播放；播放器内嵌 WebView、系统播放器不在范围内。
-- 实测速率包含预加载与接口流量，可能高于名义码率，所以只在没有声明码率时作为近似值。
+- 码率统计的是视频裸流（不含容器与音轨开销），窗口为 1 秒平均值；DRM 流走 `queueSecureInputBuffer` 时统计不到。
 - 只读取播放参数用于展示，不下载、不劫持、不修改视频内容。

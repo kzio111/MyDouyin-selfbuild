@@ -67,7 +67,6 @@ public final class Hud {
     private TextView resText;
     private TextView pillText;
     private TextView bitrateMain;
-    private TextView speedMain;
     private TextView decoderText;
     private TextView hintText;
     private GestureDetector gesture;
@@ -108,7 +107,6 @@ public final class Hud {
             }
             ticking = true;
             try {
-                probe.throughput().sample();
                 render(probe.snapshot());
                 applyCfg();
             } catch (Throwable ignored) {
@@ -364,20 +362,6 @@ public final class Hud {
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         view.addView(bitrateRow, bitrateLp);
 
-        LinearLayout speedRow = new LinearLayout(ctx);
-        speedRow.setOrientation(LinearLayout.HORIZONTAL);
-        speedRow.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams speedLp = wrap();
-        speedLp.topMargin = dp(ctx, 2);
-        speedRow.addView(label(ctx, "下载速度", 9f, C_LABEL),
-                new LinearLayout.LayoutParams(dp(ctx, 46), ViewGroup.LayoutParams.WRAP_CONTENT));
-        speedMain = label(ctx, "—", 11f, C_VALUE);
-        speedMain.setTypeface(Typeface.create(Typeface.MONOSPACE, Typeface.BOLD));
-        speedMain.setSingleLine(true);
-        speedMain.setEllipsize(TextUtils.TruncateAt.END);
-        speedRow.addView(speedMain, new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        view.addView(speedRow, speedLp);
 
         decoderText = label(ctx, "", 8f, C_SUB);
         decoderText.setTypeface(Typeface.MONOSPACE);
@@ -509,14 +493,10 @@ public final class Hud {
             setChipColor(codecChip, color);
         }
 
-        double measured = probe.throughput().bps();
         double metered = BitrateMeter.get().bps();
         double declared = metered > 0 ? metered : f.bitrate;
         if (bitrateMain != null) {
             bitrateMain.setText(declared > 0 ? formatRate(declared, mbs) : "—");
-        }
-        if (speedMain != null) {
-            speedMain.setText(measured > 0 ? formatRate(measured, mbs) : "—");
         }
 
         if (decoderText != null) {
@@ -531,14 +511,7 @@ public final class Hud {
             if (!hasVideo) {
                 pillText.setText("等待视频…");
             } else {
-                String rate;
-                if (declared > 0) {
-                    rate = "码率 " + formatRateShort(declared, mbs);
-                } else if (measured > 0) {
-                    rate = "下载 " + formatRateShort(measured, mbs);
-                } else {
-                    rate = "—";
-                }
+                String rate = declared > 0 ? "码率 " + formatRateShort(declared, mbs) : "—";
                 pillText.setText(sizeLabel + " · " + rate);
             }
         }

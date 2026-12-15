@@ -16,7 +16,6 @@ public final class Cfg {
 
     public static final String K_ENABLED = "enabled";
     public static final String K_CODEC = "show_codec";
-    public static final String K_MEASURED = "show_measured";
     public static final String K_DECODER = "show_decoder";
     public static final String K_COMPACT = "compact";
     public static final String K_UNIT_MB = "unit_mbs";
@@ -44,9 +43,6 @@ public final class Cfg {
         return snap.codec;
     }
 
-    public static boolean showMeasured() {
-        return snap.measured;
-    }
 
     public static boolean showDecoder() {
         return snap.decoder;
@@ -69,7 +65,6 @@ public final class Cfg {
             return new Snap(
                     p.getBoolean(K_ENABLED, true),
                     p.getBoolean(K_CODEC, true),
-                    p.getBoolean(K_MEASURED, true),
                     p.getBoolean(K_DECODER, true),
                     p.getBoolean(K_COMPACT, true),
                     p.getBoolean(K_UNIT_MB, false));
@@ -79,20 +74,18 @@ public final class Cfg {
     }
 
     private static final class Snap {
-        static final Snap DEFAULTS = new Snap(true, true, true, true, true, false);
+        static final Snap DEFAULTS = new Snap(true, true, true, true, false);
 
         final boolean enabled;
         final boolean codec;
-        final boolean measured;
         final boolean decoder;
         final boolean compact;
         final boolean unitMbs;
 
-        Snap(boolean enabled, boolean codec, boolean measured, boolean decoder, boolean compact,
+        Snap(boolean enabled, boolean codec, boolean decoder, boolean compact,
              boolean unitMbs) {
             this.enabled = enabled;
             this.codec = codec;
-            this.measured = measured;
             this.decoder = decoder;
             this.compact = compact;
             this.unitMbs = unitMbs;

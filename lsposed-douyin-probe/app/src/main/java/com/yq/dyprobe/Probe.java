@@ -9,7 +9,6 @@ public final class Probe {
     private static final Probe INSTANCE = new Probe();
 
     private final Facts facts = new Facts();
-    private final Throughput throughput = new Throughput();
 
     private final java.util.Map<MediaCodec, Boolean> videoCodecs =
             java.util.Collections.synchronizedMap(new java.util.WeakHashMap<MediaCodec, Boolean>());
@@ -39,9 +38,6 @@ public final class Probe {
         return facts.copy();
     }
 
-    public Throughput throughput() {
-        return throughput;
-    }
 
     /** True once no decoder has been configured for {@code ms} after the last release. */
     public boolean isIdleFor(long ms) {
@@ -68,7 +64,6 @@ public final class Probe {
             idle = true;
             idleSince = SystemClock.elapsedRealtime();
         }
-        throughput.reset();
         BitrateMeter.get().onCodecReleased(codec);
     }
 
