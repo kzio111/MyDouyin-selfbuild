@@ -67,7 +67,7 @@ public final class Hud {
     private TextView resText;
     private TextView pillText;
     private TextView bitrateMain;
-    private TextView bitrateSub;
+    private TextView speedMain;
     private TextView decoderText;
     private TextView hintText;
     private GestureDetector gesture;
@@ -349,19 +349,35 @@ public final class Hud {
         dividerLp.bottomMargin = dp(ctx, 4);
         view.addView(divider, dividerLp);
 
+        LinearLayout bitrateRow = new LinearLayout(ctx);
+        bitrateRow.setOrientation(LinearLayout.HORIZONTAL);
+        bitrateRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams bitrateLp = wrap();
+        bitrateLp.topMargin = dp(ctx, 2);
+        bitrateRow.addView(label(ctx, "码率", 9f, C_LABEL),
+                new LinearLayout.LayoutParams(dp(ctx, 46), ViewGroup.LayoutParams.WRAP_CONTENT));
         bitrateMain = label(ctx, "—", 11f, C_VALUE);
         bitrateMain.setTypeface(Typeface.create(Typeface.MONOSPACE, Typeface.BOLD));
         bitrateMain.setSingleLine(true);
         bitrateMain.setEllipsize(TextUtils.TruncateAt.END);
-        view.addView(bitrateMain, wrap());
+        bitrateRow.addView(bitrateMain, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        view.addView(bitrateRow, bitrateLp);
 
-        bitrateSub = label(ctx, "等待数据", 8f, C_SUB);
-        bitrateSub.setTypeface(Typeface.MONOSPACE);
-        bitrateSub.setSingleLine(true);
-        bitrateSub.setEllipsize(TextUtils.TruncateAt.END);
-        LinearLayout.LayoutParams subLp = wrap();
-        subLp.topMargin = dp(ctx, 1);
-        view.addView(bitrateSub, subLp);
+        LinearLayout speedRow = new LinearLayout(ctx);
+        speedRow.setOrientation(LinearLayout.HORIZONTAL);
+        speedRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams speedLp = wrap();
+        speedLp.topMargin = dp(ctx, 2);
+        speedRow.addView(label(ctx, "下载速度", 9f, C_LABEL),
+                new LinearLayout.LayoutParams(dp(ctx, 46), ViewGroup.LayoutParams.WRAP_CONTENT));
+        speedMain = label(ctx, "—", 11f, C_VALUE);
+        speedMain.setTypeface(Typeface.create(Typeface.MONOSPACE, Typeface.BOLD));
+        speedMain.setSingleLine(true);
+        speedMain.setEllipsize(TextUtils.TruncateAt.END);
+        speedRow.addView(speedMain, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        view.addView(speedRow, speedLp);
 
         decoderText = label(ctx, "", 8f, C_SUB);
         decoderText.setTypeface(Typeface.MONOSPACE);
@@ -495,21 +511,11 @@ public final class Hud {
 
         double measured = probe.throughput().bps();
         int declared = f.bitrate;
-        double bits = declared > 0 ? declared : measured;
         if (bitrateMain != null) {
-            if (bits > 0) {
-                String prefix = declared > 0 ? "" : "实测 ";
-                bitrateMain.setText(mbs
-                        ? String.format(Locale.US, "%s%.2f MB/s", prefix, bits / 8_000_000d)
-                        : String.format(Locale.US, "%s%.2f Mbps", prefix, bits / 1_000_000d));
-                String other = mbs
-                        ? String.format(Locale.US, "%.2f Mbps", bits / 1_000_000d)
-                        : String.format(Locale.US, "%.2f MB/s", bits / 8_000_000d);
-                bitrateSub.setText(declared > 0 ? other : other + " · 下载速度");
-            } else {
-                bitrateMain.setText("—");
-                bitrateSub.setText("等待数据");
-            }
+            bitrateMain.setText(declared > 0 ? formatRate(declared, mbs) : "—");
+        }
+        if (speedMain != null) {
+            speedMain.setText(measured > 0 ? formatRate(measured, mbs) : "—");
         }
 
         if (decoderText != null) {
@@ -524,14 +530,29 @@ public final class Hud {
             if (!hasVideo) {
                 pillText.setText("等待视频…");
             } else {
-                String rate = bits > 0
-                        ? (mbs
-                        ? String.format(Locale.US, "%.1fMB/s", bits / 8_000_000d)
-                        : String.format(Locale.US, "%.1fMbps", bits / 1_000_000d))
-                        : "—";
+                String rate;
+                if (declared > 0) {
+                    rate = "码率 " + formatRateShort(declared, mbs);
+                } else if (measured > 0) {
+                    rate = "下载 " + formatRateShort(measured, mbs);
+                } else {
+                    rate = "—";
+                }
                 pillText.setText(sizeLabel + " · " + rate);
             }
         }
+    }
+
+    private static String formatRate(double bits, boolean mbs) {
+        return mbs
+                ? String.format(Locale.US, "%.2f MB/s", bits / 8_000_000d)
+                : String.format(Locale.US, "%.2f Mbps", bits / 1_000_000d);
+    }
+
+    private static String formatRateShort(double bits, boolean mbs) {
+        return mbs
+                ? String.format(Locale.US, "%.1fMB/s", bits / 8_000_000d)
+                : String.format(Locale.US, "%.1fMbps", bits / 1_000_000d);
     }
 
     private void toggleUnit() {
