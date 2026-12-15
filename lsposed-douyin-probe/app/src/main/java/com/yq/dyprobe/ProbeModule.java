@@ -60,6 +60,7 @@ public final class ProbeModule extends XposedModule {
         hookInstrumentation();
         hookViewRootKey();
         hookCodecConfigure();
+        hookCodecInput();
         hookCodecRelease();
         hookFormatConstructors(loader, "com.google.android.exoplayer2.Format");
         hookFormatConstructors(loader, "androidx.media3.common.Format");
@@ -209,6 +210,35 @@ public final class ProbeModule extends XposedModule {
      * Media3/ExoPlayer releases its MediaCodecs when the player screen closes; that is the signal
      * to clear the HUD instead of leaving the previous clip's numbers on screen.
      */
+    /**
+     * Encoded video samples queued into the decoder: summing their sizes over the presentation
+     * timeline gives the elementary stream bitrate, independent of player class names.
+     */
+    private void hookCodecInput() {
+        try {
+            Method queue = MediaCodec.class.getDeclaredMethod("queueInputBuffer",
+                    int.class, int.class, int.class, long.class, int.class);
+            hook(queue)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        Object result = chain.proceed();
+                        try {
+                            Object self = chain.getThisObject();
+                            Object size = chain.getArg(2);
+                            Object pts = chain.getArg(3);
+                            if (self instanceof MediaCodec && size instanceof Integer && pts instanceof Long
+                                    && Probe.get().isVideoCodec((MediaCodec) self)) {
+                                BitrateMeter.get().onSample((MediaCodec) self, (Integer) size, (Long) pts);
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                        return result;
+                    });
+        } catch (Throwable t) {
+            log(Log.WARN, TAG, "MediaCodec.queueInputBuffer hook failed", t);
+        }
+    }
+
     private void hookCodecRelease() {
         try {
             Method release = MediaCodec.class.getDeclaredMethod("release");

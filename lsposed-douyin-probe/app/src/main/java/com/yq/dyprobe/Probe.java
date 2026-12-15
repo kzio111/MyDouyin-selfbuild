@@ -69,6 +69,7 @@ public final class Probe {
             idleSince = SystemClock.elapsedRealtime();
         }
         throughput.reset();
+        BitrateMeter.get().reset();
     }
 
     /** MediaCodec.configure(): the most trustworthy source for codec and coded resolution. */
@@ -128,6 +129,7 @@ public final class Probe {
             }
             if (Codec.isVideoMime(mime)) {
                 markVideoCodec(codec);
+                BitrateMeter.get().reset();
             }
             if (name != null && !name.isEmpty()) {
                 facts.decoder = name;

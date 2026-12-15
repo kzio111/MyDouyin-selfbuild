@@ -510,7 +510,8 @@ public final class Hud {
         }
 
         double measured = probe.throughput().bps();
-        int declared = f.bitrate;
+        double metered = BitrateMeter.get().bps();
+        double declared = metered > 0 ? metered : f.bitrate;
         if (bitrateMain != null) {
             bitrateMain.setText(declared > 0 ? formatRate(declared, mbs) : "—");
         }

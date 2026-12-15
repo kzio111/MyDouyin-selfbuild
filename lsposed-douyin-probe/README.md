@@ -26,10 +26,11 @@ MyDouyin 的 `tv/android` 是 Compose + **Media3 1.11.1 ExoPlayer**（`PlaybackC
 | --- | --- | --- |
 | 编码（H.264/H.265）、分辨率、解码器名 | `MediaCodec#configure(MediaFormat, Surface, MediaCrypto, int)`：`mime` / `width` / `height` / `crop-*` / `frame-rate` | 最高，系统层 |
 | 声明码率、`codecs` 串（avc1.640028、hvc1…） | `androidx.media3.common.Format`（以及旧 `com.google.android.exoplayer2.Format`）实例字段 | 高，HLS/DASH 有真实值 |
+| 实测码率 | MediaCodec.queueInputBuffer 的编码样本大小 ÷ 呈现时间跨度（码流裸数据，不含容器开销） | 最高，不依赖播放器类名 |
 | 引擎自报码率/宽高 | `com.ss.ttvideoengine.TTVideoEngine` / `model.VideoInfo` 同名 getter（存在才 hook） | 中，按类名探测 |
 | 实测速率（无声明值时） | `TrafficStats.getUidRxBytes` 差分 + EMA，500ms 采样 | 兜底，播放时基本等于视频下载速率 |
 
-抖音短视频多为 progressive MP4，容器和 `MediaFormat` 常不带 bitrate，所以有声明值显示精确值，没有则显示实测值 `3.87 Mbps`（不再加约等号前缀）。主数值按设置显示 **Mbps（默认）或 MB/s**，副行同时给另一个单位（1 MB/s = 8 Mbps）。
+抖音短视频多为 progressive MP4，容器和 `MediaFormat` 常不带 bitrate，所以有声明值显示精确值，没有则显示实测值 `3.87 Mbps`（不再加约等号前缀）。主数值按设置显示 **Mbps（默认）或 MB/s**，副行同时给另一个单位（1 MB/s = 8 Mbps）。界面把 **码率**（视频编码码率，优先用解码器输入样本实测，其次 `Format.bitrate`）与 **下载速度**（`TrafficStats` 实测网络接收速率）分成两行显示，不再互相顶替。
 
 ---
 
