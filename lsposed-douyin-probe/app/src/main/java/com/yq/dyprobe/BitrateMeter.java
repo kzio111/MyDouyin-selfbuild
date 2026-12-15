@@ -3,9 +3,12 @@ package com.yq.dyprobe;
 import android.media.MediaCodec;
 
 /**
- * Measures the bitrate of the video elementary stream from the encoded sample sizes the player
- * queues into the decoder. Works for progressive MP4, HLS and DASH alike, and does not depend on
- * the player's (possibly obfuscated) class names or on container metadata.
+ * Measures the video bitrate from the encoded sample sizes the player queues into the decoder.
+ *
+ * <p>For a window of samples, bitrate = sum(sample bytes) * 8 / (last presentation time -
+ * first presentation time), counting only samples after the window's start so the first frame's
+ * bytes are not paired with a duration it does not cover. Samples from other codecs (a preloading
+ * player, audio) are ignored, and a jump in the timeline starts a fresh window.</p>
  */
 public final class BitrateMeter {
     private static final BitrateMeter INSTANCE = new BitrateMeter();
@@ -14,36 +17,62 @@ public final class BitrateMeter {
         return INSTANCE;
     }
 
-    private long firstPtsUs = -1L;
-    private long lastPtsUs = -1L;
-    private long totalBytes = 0L;
+    private MediaCodec codec;
+    private long windowStartPtsUs = -1L;
+    private long maxPtsUs = -1L;
+    private long windowBytes = 0L;
     private double bps = 0d;
 
     private BitrateMeter() {
     }
 
-    public synchronized void reset() {
-        firstPtsUs = -1L;
-        lastPtsUs = -1L;
-        totalBytes = 0L;
+    /** A new video codec was configured: only its samples are counted from now on. */
+    public synchronized void setCodec(MediaCodec c) {
+        codec = c;
+        clearWindow();
+    }
+
+    public synchronized void onCodecReleased(MediaCodec c) {
+        if (c == null || c == codec) {
+            codec = null;
+            clearWindow();
+        }
+    }
+
+    private void clearWindow() {
+        windowStartPtsUs = -1L;
+        maxPtsUs = -1L;
+        windowBytes = 0L;
         bps = 0d;
     }
 
-    public synchronized void onSample(MediaCodec codec, int size, long ptsUs) {
-        if (size <= 0 || ptsUs < 0L) {
+    public synchronized void onSample(MediaCodec c, int size, long ptsUs) {
+        if (c == null || c != codec || size <= 0 || ptsUs < 0L) {
             return;
         }
-        if (firstPtsUs < 0L || ptsUs + 500_000L < lastPtsUs) {
-            // first sample, or the timeline jumped backwards (seek / new clip): start over
-            firstPtsUs = ptsUs;
-            lastPtsUs = ptsUs;
-            totalBytes = 0L;
+        if (windowStartPtsUs < 0L) {
+            windowStartPtsUs = ptsUs;
+            maxPtsUs = ptsUs;
+            windowBytes = 0L;
+            return;
         }
-        totalBytes += size;
-        lastPtsUs = ptsUs;
-        long spanUs = lastPtsUs - firstPtsUs;
-        if (spanUs >= 500_000L) {
-            bps = totalBytes * 8d * 1_000_000d / spanUs;
+        if (ptsUs + 500_000L < maxPtsUs || ptsUs > maxPtsUs + 2_000_000L) {
+            // Timeline jumped (seek / loop / new clip): start a fresh window.
+            windowStartPtsUs = ptsUs;
+            maxPtsUs = ptsUs;
+            windowBytes = 0L;
+            bps = 0d;
+            return;
+        }
+        if (ptsUs > maxPtsUs) {
+            maxPtsUs = ptsUs;
+        }
+        windowBytes += size;
+        long spanUs = maxPtsUs - windowStartPtsUs;
+        if (spanUs >= 1_000_000L) {
+            bps = windowBytes * 8d * 1_000_000d / spanUs;
+            windowStartPtsUs = maxPtsUs;
+            windowBytes = 0L;
         }
     }
 

@@ -60,7 +60,7 @@ public final class Probe {
      * The player released its decoder (leaving the player screen). Drop the last clip's numbers so
      * the HUD cannot keep showing a video that is no longer playing.
      */
-    public void onVideoCodecReleased() {
+    public void onVideoCodecReleased(MediaCodec codec) {
         synchronized (this) {
             facts.reset();
         }
@@ -69,7 +69,7 @@ public final class Probe {
             idleSince = SystemClock.elapsedRealtime();
         }
         throughput.reset();
-        BitrateMeter.get().reset();
+        BitrateMeter.get().onCodecReleased(codec);
     }
 
     /** MediaCodec.configure(): the most trustworthy source for codec and coded resolution. */
@@ -129,7 +129,7 @@ public final class Probe {
             }
             if (Codec.isVideoMime(mime)) {
                 markVideoCodec(codec);
-                BitrateMeter.get().reset();
+                BitrateMeter.get().setCodec(codec);
             }
             if (name != null && !name.isEmpty()) {
                 facts.decoder = name;

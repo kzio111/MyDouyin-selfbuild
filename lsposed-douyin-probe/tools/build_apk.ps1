@@ -69,13 +69,20 @@ $manifest = (Get-Content (Join-Path $proj 'app\src\main\AndroidManifest.xml') -R
              "<manifest xmlns:android=`"http://schemas.android.com/apk/res/android`" package=`"$PackageName`">"
 Set-Content -Encoding utf8 (Join-Path $build 'AndroidManifest.xml') $manifest
 
-& $aapt2 compile --dir (Join-Path $proj 'app\src\main\res') -o (Join-Path $build 'compiled.zip')
-if ($LASTEXITCODE -ne 0) { throw 'aapt2 compile failed' }
-& $aapt2 link -o (Join-Path $build 'base.apk') -I $androidJar `
-    --manifest (Join-Path $build 'AndroidManifest.xml') -R (Join-Path $build 'compiled.zip') `
-    --min-sdk-version 26 --target-sdk-version 34 `
-    --version-code $VersionCode --version-name $VersionName --auto-add-overlay
-if ($LASTEXITCODE -ne 0) { throw 'aapt2 link failed' }
+# aapt2 on Windows cannot open paths with non-ASCII characters, so run it from the project
+# directory with relative paths (works under D:\ai拉屎 as well as an ASCII path).
+Push-Location $proj
+try {
+    & $aapt2 compile --dir 'app\src\main\res' -o '.build\compiled.zip'
+    if ($LASTEXITCODE -ne 0) { throw 'aapt2 compile failed' }
+    & $aapt2 link -o '.build\base.apk' -I '.build\sdk\android.jar' `
+        --manifest '.build\AndroidManifest.xml' -R '.build\compiled.zip' `
+        --min-sdk-version 26 --target-sdk-version 34 `
+        --version-code $VersionCode --version-name $VersionName --auto-add-overlay
+    if ($LASTEXITCODE -ne 0) { throw 'aapt2 link failed' }
+} finally {
+    Pop-Location
+}
 
 # androidx.annotation is compile-only; two tiny stubs are enough for javac.
 $stub = Join-Path $build 'stubs\androidx\annotation'

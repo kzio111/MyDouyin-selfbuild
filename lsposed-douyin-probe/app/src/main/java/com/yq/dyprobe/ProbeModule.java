@@ -249,7 +249,7 @@ public final class ProbeModule extends XposedModule {
                         Object result = chain.proceed();
                         try {
                             if (self instanceof MediaCodec && Probe.get().isVideoCodec((MediaCodec) self)) {
-                                Probe.get().onVideoCodecReleased();
+                                Probe.get().onVideoCodecReleased((MediaCodec) self);
                             }
                         } catch (Throwable ignored) {
                         }
