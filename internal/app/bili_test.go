@@ -54,6 +54,7 @@ type stubBiliService struct {
 	refreshCookieFn func(ctx context.Context) (bool, error)
 	logoutFn        func(ctx context.Context) error
 	playerInfoFn    func(ctx context.Context, bvid string, cid int64) (bili.PlayerInfo, error)
+	onlineFn        func(ctx context.Context, bvid string, cid int64) (string, error)
 	fetchSubtitleFn func(ctx context.Context, rawURL string) ([]bili.SubtitleCue, error)
 	videoRelFn      func(ctx context.Context, bvid string) (bili.VideoRelation, error)
 	authorRelFn     func(ctx context.Context, mid int64) (bool, error)
@@ -383,6 +384,16 @@ func (s *stubBiliService) FetchSubtitle(ctx context.Context, rawURL string) ([]b
 	return nil, nil
 }
 
+func (s *stubBiliService) OnlineTotal(ctx context.Context, bvid string, cid int64) (string, error) {
+	s.mu.Lock()
+	fn := s.onlineFn
+	s.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, bvid, cid)
+	}
+	return "", nil
+}
+
 func (s *stubBiliService) VideoRelation(ctx context.Context, bvid string) (bili.VideoRelation, error) {
 	s.mu.Lock()
 	fn := s.videoRelFn
@@ -521,6 +532,10 @@ func (s *stubBiliService) LikeComment(ctx context.Context, aid, rpid int64, like
 		return fn(ctx, aid, rpid, like)
 	}
 	return nil
+}
+
+func (s *stubBiliService) EmotePanel(context.Context) ([]bili.EmotePackage, error) {
+	return nil, nil
 }
 
 func (s *stubBiliService) SendDanmaku(ctx context.Context, aid, cid int64, at time.Duration, text string, color uint32, mode int) (int64, error) {

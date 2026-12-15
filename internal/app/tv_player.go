@@ -631,7 +631,14 @@ func (a *app) tvSeek(tp *tvPlayer, target time.Duration) {
 	if tp == nil || tp.live || tp.pl.vp == nil {
 		return
 	}
-	if dur := tp.duration(); dur > time.Second {
+	dur := tp.duration()
+	if a.tv != nil && seekRunsOut(tp.paused, tp.currentPos(), target, dur) {
+		if !tp.finished {
+			a.tvFinish(tp)
+		}
+		return
+	}
+	if dur > time.Second {
 		target = min(target, dur-time.Second)
 	}
 	tp.seekMedia(max(0, target))
@@ -2073,32 +2080,40 @@ func (a *app) tvTick(tp *tvPlayer, at, dur time.Duration) {
 	}
 	skipOutro := tp.skip.inOutro(at, dur) && tp.epIdx+1 < len(tp.episodes())
 	if skipOutro || tp.ended(at, dur) {
-		tp.finished = true
-		a.tvCheckpoint(true)
-		if tp.epIdx+1 < len(tp.episodes()) {
-			if skipOutro {
-				a.toast = "已跳过片尾，播放下一集"
-			}
-			gen := tp.loadGen
-			a.post(func() {
-				if a.tv != t || t.player != tp || tp.loadGen != gen || !tp.finished {
-					return
-				}
-				if next := tp.epIdx + 1; next < len(tp.episodes()) {
-					a.tvPlayEpisode(tp.routeIdx, next, 0)
-				} else {
-					tp.paused = true
-					tp.pauseMedia()
-				}
-			})
-		} else {
-			tp.paused = true
-			tp.pauseMedia()
+		if skipOutro {
+			a.toast = "已跳过片尾，播放下一集"
 		}
+		a.tvFinish(tp)
 		return
 	}
 	tp.lastAt, tp.resume = at, at
 	a.tvCheckpoint(false)
+}
+
+// tvFinish ends the episode playing: the next one plays, or it stops at the
+// end. Playback reaching the end calls it, and so does a seek that runs into
+// the end (#739).
+func (a *app) tvFinish(tp *tvPlayer) {
+	t := a.tv
+	tp.finished = true
+	a.tvCheckpoint(true)
+	if tp.epIdx+1 < len(tp.episodes()) {
+		gen := tp.loadGen
+		a.post(func() {
+			if a.tv != t || t.player != tp || tp.loadGen != gen || !tp.finished {
+				return
+			}
+			if next := tp.epIdx + 1; next < len(tp.episodes()) {
+				a.tvPlayEpisode(tp.routeIdx, next, 0)
+			} else {
+				tp.paused = true
+				tp.pauseMedia()
+			}
+		})
+	} else {
+		tp.paused = true
+		tp.pauseMedia()
+	}
 }
 
 // --- Views ---
@@ -2524,8 +2539,7 @@ func (a *app) tvControls(c *ui.Context, tp *tvPlayer, at, dur time.Duration, w, 
 				if tp.dragging {
 					shown = time.Duration(float64(dur) * float64(tp.dragAt))
 				}
-				ui.Text(c, tl(biliClock(shown)+" / "+biliClock(dur))).FontSize(12).FontWeight(500).
-					TextColor(ui.RGBA(255, 255, 255, 0.85)).Margin(0, 6, 0, 4).SingleLine()
+				playerClock(c, biliClock(shown), biliClock(dur)).Margin(0, 6, 0, 4)
 			}
 			ui.Box(c).Grow(1)
 			if show[tvBarExt] && chip(c.Key("tv-ext"), a.tvHandoffLabel(), true).Clicked() {
