@@ -46,7 +46,7 @@ public final class SettingsActivity extends Activity {
         addSwitch(column, Cfg.K_CODEC, true, "显示编码格式", "H.264 / H.265 以及底层 MIME");
         addSwitch(column, Cfg.K_MEASURED, true, "显示实测速率", "视频没有声明码率时作为参考值");
         addSwitch(column, Cfg.K_DECODER, true, "显示解码器", "硬解 / 软解与具体组件名");
-        addSwitch(column, Cfg.K_COMPACT, false, "默认收起", "打开播放器时先显示成小胶囊");
+        addSwitch(column, Cfg.K_COMPACT, true, "默认收起", "打开播放器时只显示小胶囊，单击胶囊展开详情");
         addSwitch(column, Cfg.K_UNIT_MB, false, "码率用 MB/s 显示", "默认 Mbps；也可以直接单击卡片切换");
 
         TextView stepsTitle = text("使用步骤", 13f, 0xFFF2F7FF, true);

@@ -71,7 +71,7 @@ public final class Cfg {
                     p.getBoolean(K_CODEC, true),
                     p.getBoolean(K_MEASURED, true),
                     p.getBoolean(K_DECODER, true),
-                    p.getBoolean(K_COMPACT, false),
+                    p.getBoolean(K_COMPACT, true),
                     p.getBoolean(K_UNIT_MB, false));
         } catch (Throwable ignored) {
             return Snap.DEFAULTS;
@@ -79,7 +79,7 @@ public final class Cfg {
     }
 
     private static final class Snap {
-        static final Snap DEFAULTS = new Snap(true, true, true, true, false, false);
+        static final Snap DEFAULTS = new Snap(true, true, true, true, true, false);
 
         final boolean enabled;
         final boolean codec;

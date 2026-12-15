@@ -209,6 +209,10 @@ public final class Hud {
                     toggleUnit();
                     return true;
                 }
+                if (badge != null && badge.getVisibility() == View.VISIBLE) {
+                    applyCollapsed(false, true);
+                    return true;
+                }
                 return false;
             }
 
