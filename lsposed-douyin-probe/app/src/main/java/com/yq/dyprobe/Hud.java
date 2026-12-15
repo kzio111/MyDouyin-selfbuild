@@ -498,13 +498,14 @@ public final class Hud {
         double bits = declared > 0 ? declared : measured;
         if (bitrateMain != null) {
             if (bits > 0) {
+                String prefix = declared > 0 ? "" : "实测 ";
                 bitrateMain.setText(mbs
-                        ? String.format(Locale.US, "%.2f MB/s", bits / 8_000_000d)
-                        : String.format(Locale.US, "%.2f Mbps", bits / 1_000_000d));
+                        ? String.format(Locale.US, "%s%.2f MB/s", prefix, bits / 8_000_000d)
+                        : String.format(Locale.US, "%s%.2f Mbps", prefix, bits / 1_000_000d));
                 String other = mbs
                         ? String.format(Locale.US, "%.2f Mbps", bits / 1_000_000d)
                         : String.format(Locale.US, "%.2f MB/s", bits / 8_000_000d);
-                bitrateSub.setText(other);
+                bitrateSub.setText(declared > 0 ? other : other + " · 下载速度");
             } else {
                 bitrateMain.setText("—");
                 bitrateSub.setText("等待数据");
