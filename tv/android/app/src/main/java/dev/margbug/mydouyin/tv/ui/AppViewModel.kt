@@ -9,7 +9,9 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.SystemClock
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -17,6 +19,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.media3.common.PlaybackException
 import coil3.ImageLoader
+import dev.margbug.mydouyin.tv.R
 import dev.margbug.mydouyin.tv.core.AddSourceRequest
 import dev.margbug.mydouyin.tv.core.AuthStatus
 import dev.margbug.mydouyin.tv.core.ChannelKind
@@ -62,6 +65,7 @@ import dev.margbug.mydouyin.tv.core.SuggestResponse
 import dev.margbug.mydouyin.tv.core.ToastLevel
 import dev.margbug.mydouyin.tv.core.TvSettings
 import dev.margbug.mydouyin.tv.core.TvboxSources
+import dev.margbug.mydouyin.tv.core.VerifyChallenge
 import dev.margbug.mydouyin.tv.core.WebDavPatch
 import dev.margbug.mydouyin.tv.core.WebDavView
 import dev.margbug.mydouyin.tv.core.WebLoginSite
@@ -74,8 +78,13 @@ import dev.margbug.mydouyin.tv.core.isDouyinShortVideo
 import dev.margbug.mydouyin.tv.core.isDynamicPostCard
 import dev.margbug.mydouyin.tv.core.isHongguoReservation
 import dev.margbug.mydouyin.tv.core.isUserCard
+import dev.margbug.mydouyin.tv.core.pickId
 import dev.margbug.mydouyin.tv.image.CoverImages
 import dev.margbug.mydouyin.tv.player.PlaybackController
+import dev.margbug.mydouyin.tv.player.READER_AUDIO_DEFAULT_TONE_ID
+import dev.margbug.mydouyin.tv.player.READER_AUDIO_SPEEDS
+import dev.margbug.mydouyin.tv.player.ReaderAudioController
+import dev.margbug.mydouyin.tv.player.normalizeReaderAudioSpeed
 import dev.margbug.mydouyin.tv.player.saveVideo
 import dev.margbug.mydouyin.tv.player.sessionShareUrl
 import dev.margbug.mydouyin.tv.player.shareIntent
@@ -98,6 +107,7 @@ import dev.margbug.mydouyin.tv.remote.UiIntent
 import dev.margbug.mydouyin.tv.remote.openActionFor
 import dev.margbug.mydouyin.tv.ui.theme.AppThemeMode
 import java.io.File
+import kotlin.math.abs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -177,7 +187,12 @@ data class ReplyThread(
     val page: CommentPage? = null,
     val loading: Boolean = false,
     val error: String? = null,
+    /** Douyin's verification of the failed page, which this device can pass itself (#761). */
+    val verify: VerifyChallenge? = null,
 )
+
+/** A [VerifyChallenge] being shown, and what to run once it is passed. */
+internal data class VerificationUi(val mode: Mode, val challenge: VerifyChallenge, val retry: () -> Unit, val passing: Boolean = false)
 
 /** Reply threads of one comment list, keyed by [replyThreadKey]; a new [sessionKey] starts empty. */
 data class ReplyThreads(val sessionKey: String = "", val threads: Map<String, ReplyThread> = emptyMap())
@@ -278,6 +293,7 @@ const val READER_TOUCH_FONT_DEFAULT = 18
 
 private const val PREF_HONGGUO_LIST = "hongguoList"
 private const val PREF_YOUTUBE_LIST = "youtubeList"
+private const val PREF_SHORT_COVERS_LARGE = "shortCoversLarge"
 
 /** The id of 媒体库's 稍后观看 shelf (yt.BrowseWatchLater). */
 internal const val YOUTUBE_WATCH_LATER = "VLWL"
@@ -354,6 +370,9 @@ internal const val READER_PREF_LINE_HEIGHT = "lineHeight"
 internal const val READER_PREF_PAGE_TRANSITION = "pageTransition"
 internal const val READER_PREF_ANTI_MISTOUCH = "antiMistouch"
 internal const val READER_PREF_AUTO_SCROLL = "autoScrollSpeed"
+internal const val READER_PREF_AUDIO_TONE_ID = "audioToneId"
+internal const val READER_PREF_AUDIO_SPEED = "audioSpeed"
+internal const val READER_PREF_AUDIO_STREAM_TTS = "audioStreamTts"
 internal const val READER_PREF_ANCHOR_PREFIX = "anchor_"
 
 enum class ReaderMode(val id: String, val label: String) {
@@ -493,6 +512,33 @@ internal fun loadReaderAutoScrollSpeed(prefs: SharedPreferences): ReaderAutoScro
 internal fun saveReaderAutoScrollSpeed(prefs: SharedPreferences, speed: ReaderAutoScrollSpeed): ReaderAutoScrollSpeed {
     prefs.edit().putString(READER_PREF_AUTO_SCROLL, speed.id).apply()
     return speed
+}
+
+internal fun loadReaderAudioToneId(prefs: SharedPreferences): Long =
+    prefs.getLong(READER_PREF_AUDIO_TONE_ID, READER_AUDIO_DEFAULT_TONE_ID)
+        .takeIf { it > 0L } ?: READER_AUDIO_DEFAULT_TONE_ID
+
+internal fun saveReaderAudioToneId(prefs: SharedPreferences, toneId: Long): Long {
+    val safe = if (toneId > 0L) toneId else READER_AUDIO_DEFAULT_TONE_ID
+    prefs.edit().putLong(READER_PREF_AUDIO_TONE_ID, safe).apply()
+    return safe
+}
+
+internal fun loadReaderAudioSpeed(prefs: SharedPreferences): Float =
+    normalizeReaderAudioSpeed(prefs.getFloat(READER_PREF_AUDIO_SPEED, 1.0f))
+
+internal fun saveReaderAudioSpeed(prefs: SharedPreferences, speed: Float): Float {
+    val safe = normalizeReaderAudioSpeed(speed)
+    prefs.edit().putFloat(READER_PREF_AUDIO_SPEED, safe).apply()
+    return safe
+}
+
+internal fun loadReaderAudioStreamTts(prefs: SharedPreferences): Boolean =
+    prefs.getBoolean(READER_PREF_AUDIO_STREAM_TTS, false)
+
+internal fun saveReaderAudioStreamTts(prefs: SharedPreferences, enabled: Boolean): Boolean {
+    prefs.edit().putBoolean(READER_PREF_AUDIO_STREAM_TTS, enabled).apply()
+    return enabled
 }
 
 internal fun saveReaderAnchor(prefs: SharedPreferences, bookId: String, itemId: String, anchor: ReaderAnchor) {
@@ -720,14 +766,12 @@ const val LOCAL_T3_OFFER = "也可以让这台设备自己解析其中含 classe
 const val FOCUS_FIRST = "\u0000first"
 
 internal fun startupMode(
-    lastModeId: String?,
     defaultMode: Mode,
     modes: List<ModeInfo>,
     hiddenModes: Set<Mode> = emptySet(),
 ): Mode {
     val available = modes.map { it.id }.filter { it !in hiddenModes }.ifEmpty { modes.map { it.id } }
-    return Mode.fromId(lastModeId.orEmpty())?.takeIf { it in available }
-        ?: defaultMode.takeIf { it in available }
+    return defaultMode.takeIf { it in available }
         ?: available.firstOrNull()
         ?: Mode.TVBOX
 }
@@ -770,7 +814,7 @@ internal fun toggleModeVisibility(
  * [hidden] with tab [id] shown again, or hidden; null when [id] is the last of [all] still shown,
  * which stays (#753).
  */
-internal fun toggleHiddenChannel(hidden: List<String>, all: List<String>, id: String): List<String>? = when {
+internal fun <T> toggleHiddenChannel(hidden: List<T>, all: List<T>, id: T): List<T>? = when {
     id in hidden -> hidden - id
     all.count { it !in hidden && it != id } == 0 -> null
     else -> hidden + id
@@ -835,6 +879,7 @@ class AppViewModel internal constructor(
     app: Application,
     sleepScope: CoroutineScope? = null,
     sleepClockMs: () -> Long = SystemClock::elapsedRealtime,
+    private val startRuntime: suspend (Context, String) -> CoreStart = CoreRuntime::start,
 ) : AndroidViewModel(app) {
     constructor(app: Application) : this(app, null, SystemClock::elapsedRealtime)
 
@@ -881,6 +926,15 @@ class AppViewModel internal constructor(
     fun toggleYouTubeLayout() {
         youtubeList = !youtubeList
         modePreferences.edit().putBoolean(PREF_YOUTUBE_LIST, youtubeList).apply()
+    }
+
+    /** A phone's 9:16 browse grid in two big columns instead of three compact ones (#813), switched in its top bar. */
+    var shortCoversLarge by mutableStateOf(modePreferences.getBoolean(PREF_SHORT_COVERS_LARGE, false))
+        private set
+
+    fun toggleShortCoversSize() {
+        shortCoversLarge = !shortCoversLarge
+        modePreferences.edit().putBoolean(PREF_SHORT_COVERS_LARGE, shortCoversLarge).apply()
     }
 
     var themeMode by mutableStateOf(loadThemeMode(modePreferences, isTv))
@@ -959,6 +1013,24 @@ class AppViewModel internal constructor(
         onVodDecodeFailure = ::onVodDecodeFailure,
     )
     val sleepTimer = SleepTimerController(sleepScope ?: viewModelScope, sleepClockMs, ::onSleepTimerExpired)
+    private val readerPrefs = app.getSharedPreferences("reader", Context.MODE_PRIVATE)
+    var readerAudioToneId by mutableLongStateOf(loadReaderAudioToneId(readerPrefs))
+        private set
+    var readerAudioSpeed by mutableFloatStateOf(loadReaderAudioSpeed(readerPrefs))
+        private set
+    var readerAudioStreamTts by mutableStateOf(loadReaderAudioStreamTts(readerPrefs))
+        private set
+    private var continueReaderAudioAfterLoad = false
+    val readerAudio: ReaderAudioController = ReaderAudioController(
+        context = app,
+        scope = viewModelScope,
+        client = { client },
+        onChapterFinished = ::onReaderAudioChapterFinished,
+        onNotice = { msg -> if (msg.isNotBlank()) showToast(msg) },
+        onError = { msg -> if (msg.isNotBlank()) showToast(msg, ToastLevel.ERROR) },
+    ).also {
+        it.initPreferences(readerAudioToneId, readerAudioSpeed)
+    }
     var playbackQueue by mutableStateOf<PlaybackQueue?>(null)
         private set
     var liveList by mutableStateOf<LiveList?>(null)
@@ -1063,7 +1135,7 @@ class AppViewModel internal constructor(
         core = CoreUi.Starting
         viewModelScope.launch {
             val app = getApplication<Application>()
-            when (val r = CoreRuntime.start(app, NativeReverseBridge.currentProxy(app))) {
+            when (val r = startRuntime(app, NativeReverseBridge.currentProxy(app))) {
                 is CoreStart.LibraryMissing -> core = CoreUi.Missing(r.reason)
                 is CoreStart.Failed -> core = CoreUi.Failed(r.message)
                 is CoreStart.Ready -> {
@@ -1072,13 +1144,13 @@ class AppViewModel internal constructor(
                     imageLoader = CoverImages.loader(app, c)
                     remoteWebUrl = r.endpoint.remoteWebUrl
                     bridge = NativeReverseBridge(app, c, viewModelScope).also { it.start() }
-                    core = CoreUi.Ready
-                    launch { c.events(onConnected = { viewModelScope.launch { refreshCompanion() } }).collect(::onEvent) }
+                    val modesJob = launch { loadModes() }
                     settings = runCatching { c.settings() }.getOrDefault(TvSettings())
                     bridge?.setLocalT3(settings.tvboxLocalT3)
-                    loadModes()
-                    val lastModeId = modePreferences.all["lastMode"] as? String
-                    selectMode(startupMode(lastModeId, settings.defaultMode, modes, settings.hiddenModes.toSet()))
+                    modesJob.join()
+                    selectMode(startupMode(settings.defaultMode, modes, hiddenModes))
+                    core = CoreUi.Ready
+                    launch { c.events(onConnected = { viewModelScope.launch { refreshCompanion() } }).collect(::onEvent) }
                     refreshHistory()
                     syncHongguoCloud(force = true)
                     launch { refreshCompanion() }
@@ -1390,7 +1462,6 @@ class AppViewModel internal constructor(
         if (modes.none { it.id == m } || m in hiddenModes) return
         groupMemory = groupMemory.remember(m, modes)
         modePreferences.edit()
-            .putString("lastMode", m.id)
             .putString("groupModes", groupMemory.encode())
             .apply()
         selectMode(m)
@@ -1401,7 +1472,6 @@ class AppViewModel internal constructor(
         if (modes.none { it.id == m }) return
         groupMemory = groupMemory.remember(m, modes)
         modePreferences.edit()
-            .putString("lastMode", m.id)
             .putString("groupModes", groupMemory.encode())
             .apply()
         if (m != mode) {
@@ -1566,9 +1636,15 @@ class AppViewModel internal constructor(
         loadFeed(mode, ch, base + (key to value))
     }
 
-    private fun loadFeed(m: Mode, channel: String, filter: Map<String, String>) {
+    private fun loadFeed(m: Mode, channel: String, requested: Map<String, String>) {
         val c = client ?: return
         val key = feedKey(m, channel)
+        val filter = if (m == Mode.DOUYIN && channel == "picks" &&
+            (requested["tab"]?.toIntOrNull() ?: 0) in settings.hiddenDouyinPickTabs
+        ) {
+            val first = settings.douyinPickTabs.firstOrNull { it.pickId !in settings.hiddenDouyinPickTabs }
+            if (first == null || first.value.isEmpty()) requested - "tab" else requested + ("tab" to first.value)
+        } else requested
         val pending = FeedState(Load.Loading, filter)
         if (feeds[key] == pending) return
         feeds[key] = pending
@@ -2065,6 +2141,7 @@ class AppViewModel internal constructor(
 
     private fun resolve(request: PlayRequest, startAtSec: Int? = null, beforeOpen: (() -> Unit)? = null) {
         val c = client ?: return
+        stopReaderAudio()
         resolveJob?.cancel()
         resolveJob = viewModelScope.launch {
             val key = prefetchKey(request)
@@ -2235,12 +2312,14 @@ class AppViewModel internal constructor(
         sleepTimer.clear()
         resolveJob?.cancel()
         clearPrefetched()
+        stopReaderAudio()
         playback.close()
         _exit.tryEmit(Unit)
     }
 
     private fun onSleepTimerExpired() {
         resolveJob?.cancel()
+        readerAudio.pause()
         playback.pauseForSleep()
         if ((remote as? RemoteState.Modal)?.kind == ModalKind.SLEEP_TIMER) {
             intent(UiIntent.CloseModal)
@@ -2551,7 +2630,7 @@ class AppViewModel internal constructor(
             val t = now.threads[key] ?: return@launch
             val next = result.fold(
                 { page -> t.copy(page = base?.let { mergeCommentPage(it, page) } ?: page, loading = false) },
-                { err -> t.copy(loading = false, error = errorOf(err).message) },
+                { err -> errorOf(err).let { t.copy(loading = false, error = it.message, verify = it.verify) } },
             )
             replyThreads = now.copy(threads = now.threads + (key to next))
         }
@@ -3337,6 +3416,12 @@ class AppViewModel internal constructor(
             invalidateMode(Mode.TVBOX)
             refreshSources()
         }
+        if (prev.hiddenDouyinPickTabs != saved.hiddenDouyinPickTabs) {
+            val old = feeds.remove(feedKey(Mode.DOUYIN, "picks"))
+            if (mode == Mode.DOUYIN && channelId == "picks" && "picks" !in saved.hiddenDouyinChannels) {
+                loadFeed(Mode.DOUYIN, "picks", old?.filter.orEmpty())
+            }
+        }
         if (prev.hiddenDouyinChannels != saved.hiddenDouyinChannels) {
             saved.hiddenDouyinChannels.forEach { feeds.remove(feedKey(Mode.DOUYIN, it)) }
             // Reloading moves off a tab just hidden, to the first one shown.
@@ -3437,6 +3522,15 @@ class AppViewModel internal constructor(
             return
         }
         updateSettings { it.copy(hiddenDouyinChannels = next) }
+    }
+
+    fun toggleDouyinPickTab(id: Int) {
+        val next = toggleHiddenChannel(settings.hiddenDouyinPickTabs, settings.douyinPickTabs.map { it.pickId }, id)
+        if (next == null) {
+            showToast(getApplication<Application>().getString(R.string.pick_tabs_last), ToastLevel.WARN)
+            return
+        }
+        updateSettings { it.copy(hiddenDouyinPickTabs = next) }
     }
 
     fun toggleModeVisibility(target: Mode) {
@@ -3547,6 +3641,34 @@ class AppViewModel internal constructor(
 
     internal fun prepareDouyinLogin(view: android.webkit.WebView) = bridge?.prepareDouyinLogin(view)
 
+    /** The verification shown over the app, or null. */
+    internal var verification by mutableStateOf<VerificationUi?>(null)
+        private set
+
+    /** Shows [challenge] for the user to pass on this device, then runs [retry] (#761). */
+    fun startVerification(m: Mode, challenge: VerifyChallenge, retry: () -> Unit) {
+        verification = VerificationUi(m, challenge, retry)
+    }
+
+    fun closeVerification() {
+        verification = null
+    }
+
+    /** The page answered the held-back read: the core keeps the page's cookies and reads through it, then [VerificationUi.retry]. */
+    internal fun verificationPassed() {
+        val v = verification?.takeIf { !it.passing } ?: return
+        val c = client ?: return
+        verification = v.copy(passing = true)
+        viewModelScope.launch {
+            runCatching { c.verified(v.mode) }.onFailure {
+                if (it is CancellationException) throw it
+                showError(it)
+            }
+            if (verification?.challenge == v.challenge) verification = null
+            v.retry()
+        }
+    }
+
     internal fun finishWebLogin(cookieHeader: String?, onImported: () -> Unit = {}) {
         val current = webLogin ?: return
         val c = client ?: return
@@ -3601,6 +3723,15 @@ class AppViewModel internal constructor(
     /** Makes a saved login the mode's session; the AuthUpdated event that follows reloads its feeds. */
     fun switchAccount(m: Mode, account: SavedAccount) {
         changeAccount(m, "已切换到 ${account.name}") { it.switchAccount(m, account.id) }
+    }
+
+    /**
+     * Signs another account in beside those kept. Douyin's WebViews forget the login in use first, or its web
+     * login would just show that account again; the core keeps it in the list, one tap away (#787).
+     */
+    fun addAccount(m: Mode, preferWeb: Boolean) {
+        if (m == Mode.DOUYIN) bridge?.forgetDouyinWebLogin()
+        startLogin(m, preferWeb = preferWeb)
     }
 
     fun removeAccount(m: Mode, account: SavedAccount) {
@@ -3820,7 +3951,6 @@ class AppViewModel internal constructor(
         private set
     var readerToc by mutableStateOf<ReaderTocUi?>(null)
         private set
-    private val readerPrefs = app.getSharedPreferences("reader", Context.MODE_PRIVATE)
     var readerPaperTheme by mutableStateOf(loadReaderPaperTheme(readerPrefs))
         private set
 
@@ -3852,6 +3982,8 @@ class AppViewModel internal constructor(
 
     /** Opens [book] at [itemId], or where it was left when empty. */
     fun openReader(book: MediaCard, itemId: String = "") {
+        continueReaderAudioAfterLoad = false
+        readerAudio.stop()
         if (readerToc?.bookId != book.id) readerToc = null
         intent(UiIntent.OpenReader)
         loadChapter(book, itemId, atEnd = false)
@@ -3867,7 +3999,13 @@ class AppViewModel internal constructor(
         viewModelScope.launch {
             val r = runCatching { c.readChapter(book.id, itemId) }
             if (reader?.gen != gen) return@launch
-            r.fold({ showChapter(book, it, atEnd, gen) }, { reader = ReaderUi(book, Load.Failed(errorOf(it)), gen = gen) })
+            r.fold(
+                { showChapter(book, it, atEnd, gen) },
+                {
+                    continueReaderAudioAfterLoad = false
+                    reader = ReaderUi(book, Load.Failed(errorOf(it)), gen = gen)
+                },
+            )
         }
     }
 
@@ -3883,6 +4021,15 @@ class AppViewModel internal constructor(
             gen = gen,
         )
         saveReading()
+        readerAudio.loadTones(book.id)
+        if (continueReaderAudioAfterLoad) {
+            continueReaderAudioAfterLoad = false
+            if (!ch.locked && ch.paragraphs.isNotEmpty()) {
+                startReaderAudioFor(ch, startParagraph = 0)
+            } else if (ch.locked) {
+                showToast(ch.notice.ifBlank { "该章节需要登录后解锁" })
+            }
+        }
         if (ch.nextId.isEmpty()) return
         val c = client ?: return
         viewModelScope.launch {
@@ -3903,10 +4050,18 @@ class AppViewModel internal constructor(
 
     /** Past either end of a chapter: the next one from its top, the previous from its last page. */
     fun turnChapter(delta: Int, atEnd: Boolean = delta < 0) {
+        turnChapterInternal(delta, atEnd, stopAudio = true)
+    }
+
+    private fun turnChapterInternal(delta: Int, atEnd: Boolean, stopAudio: Boolean) {
         val r = reader ?: return
         val ch = r.chapter.valueOrNull ?: return
         val id = if (delta > 0) ch.nextId else ch.prevId
         if (id.isEmpty()) return showToast(if (delta > 0) "已经是最后一章了" else "已经是第一章了")
+        if (stopAudio) {
+            continueReaderAudioAfterLoad = false
+            readerAudio.stop()
+        }
         loadChapter(r.book, id, atEnd)
     }
 
@@ -3970,6 +4125,8 @@ class AppViewModel internal constructor(
         val r = reader ?: return
         intent(UiIntent.CloseReaderToc)
         if (itemId.isEmpty() || itemId == r.chapter.valueOrNull?.itemId) return
+        continueReaderAudioAfterLoad = false
+        readerAudio.stop()
         loadChapter(r.book, itemId, atEnd = false)
     }
 
@@ -4026,8 +4183,108 @@ class AppViewModel internal constructor(
         readerAutoScrollSpeed = saveReaderAutoScrollSpeed(readerPrefs, speed)
     }
 
+    // --- Fanqie official AI reading ---
+
+    fun toggleReaderAudio() {
+        if (readerAudio.active) {
+            stopReaderAudio()
+            return
+        }
+        val ch = reader?.chapter?.valueOrNull ?: return
+        if (ch.locked) {
+            showToast(ch.notice.ifBlank { "当前章节暂不可朗读" })
+            return
+        }
+        if (ch.paragraphs.isEmpty()) {
+            showToast("当前章节暂无可朗读正文")
+            return
+        }
+        val startPara = readerAnchor.paragraphIndex.coerceIn(0, ch.paragraphs.lastIndex)
+        startReaderAudioFor(ch, startPara)
+    }
+
+    fun toggleReaderAudioPlayPause() {
+        if (!readerAudio.active) {
+            toggleReaderAudio()
+        } else {
+            readerAudio.togglePlayPause()
+        }
+    }
+
+    fun stopReaderAudio() {
+        continueReaderAudioAfterLoad = false
+        readerAudio.stop()
+    }
+
+    fun stepReaderAudioParagraph(delta: Int) {
+        readerAudio.stepParagraph(delta)
+    }
+
+    fun cycleReaderAudioSpeed() {
+        val idx = READER_AUDIO_SPEEDS.indexOfFirst { abs(it - readerAudioSpeed) < 0.01f }
+        val next = READER_AUDIO_SPEEDS[(idx + 1) % READER_AUDIO_SPEEDS.size]
+        selectReaderAudioSpeed(next)
+    }
+
+    fun selectReaderAudioSpeed(speed: Float) {
+        readerAudioSpeed = saveReaderAudioSpeed(readerPrefs, speed)
+        readerAudio.updateSpeed(readerAudioSpeed)
+    }
+
+    fun selectReaderAudioTone(toneId: Long) {
+        val next = saveReaderAudioToneId(readerPrefs, toneId)
+        val changed = next != readerAudioToneId || (readerAudio.active && next != readerAudio.toneId)
+        readerAudioToneId = next
+        readerAudio.updateToneId(next)
+        if (readerAudio.active && changed) {
+            val ch = reader?.chapter?.valueOrNull ?: return
+            val startPara = (readerAudio.spokenParagraph ?: readerAnchor.paragraphIndex)
+                .coerceIn(0, ch.paragraphs.lastIndex.coerceAtLeast(0))
+            startReaderAudioFor(ch, startPara)
+        }
+    }
+
+    fun toggleReaderAudioStreamTts() {
+        readerAudioStreamTts = saveReaderAudioStreamTts(readerPrefs, !readerAudioStreamTts)
+        if (readerAudio.active) {
+            val ch = reader?.chapter?.valueOrNull ?: return
+            val startPara = (readerAudio.spokenParagraph ?: readerAnchor.paragraphIndex)
+                .coerceIn(0, ch.paragraphs.lastIndex.coerceAtLeast(0))
+            startReaderAudioFor(ch, startPara)
+        }
+    }
+
+    private fun startReaderAudioFor(ch: ReadChapter, startParagraph: Int) {
+        resolveJob?.cancel()
+        playback.close()
+        val bookId = ch.bookId.ifEmpty { reader?.book?.id.orEmpty() }
+        if (bookId.isEmpty() || ch.itemId.isEmpty()) return
+        readerAudio.start(
+            bookId = bookId,
+            itemId = ch.itemId,
+            paragraphs = ch.paragraphs,
+            startParagraph = startParagraph,
+            toneId = readerAudioToneId,
+            speed = readerAudioSpeed,
+            preferStreamTts = readerAudioStreamTts,
+        )
+    }
+
+    private fun onReaderAudioChapterFinished() {
+        val ch = reader?.chapter?.valueOrNull ?: return
+        if (ch.nextId.isEmpty()) {
+            readerAudio.stop()
+            showToast("已读完最新章节")
+            return
+        }
+        continueReaderAudioAfterLoad = true
+        turnChapterInternal(+1, atEnd = false, stopAudio = false)
+    }
+
     /** Leaving the reader: once the place is saved, the detail page and the shelves show it. */
     private fun closeReader() {
+        continueReaderAudioAfterLoad = false
+        readerAudio.stop()
         val book = reader?.book
         val saved = saveReading()
         reader = null
@@ -4198,6 +4455,7 @@ class AppViewModel internal constructor(
     override fun onCleared() {
         hongguoCloudSyncJob?.cancel()
         sleepTimer.clear()
+        readerAudio.release()
         playback.close()
         bridge?.stop()
         CoreRuntime.stop()

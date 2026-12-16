@@ -318,6 +318,7 @@ func (h *stageHUD) want(now time.Time, px, py float32, over, pinned, clear bool)
 func (a *app) setClear(on bool) {
 	a.clear = on
 	if on {
+		a.barMoreOpen = false
 		a.chaptersOpen = false
 		a.scaleOpen = false
 		a.stageHUD.activeAt = time.Time{}
@@ -366,6 +367,7 @@ type app struct {
 	descScrollHit       bool      // current wheel event hit an unfolded caption scroll box (#424)
 	picturePress        picturePress
 	pictureTap          pictureTap
+	douyinDoubleClick   dyDoubleClick
 	spaceTap            spaceTap
 	pictureBounds       ui.Rect
 	likeHeart           likeHeart
@@ -433,8 +435,10 @@ type app struct {
 	mine                         map[string]*page // 我的's tabs, by name, once the account is known
 	mineTab                      string
 
-	tab      int           // 精选's tab shown, a dy.Tabs ID
-	tabPages map[int]*page // 精选's tabs opened, kept as they were scrolled
+	tab                  int           // 精选's tab shown, a dy.Tabs ID
+	tabPages             map[int]*page // 精选's tabs opened, kept as they were scrolled
+	hiddenPickTabs       []int
+	settingsPickTabsOpen bool
 
 	notes           *notes // the notifications open beside the page, or nil
 	unread          int
@@ -479,6 +483,7 @@ type app struct {
 	blurAction     string             // 切走窗口时, one of blurActions (#220)
 	biliRight      [2]biliRightAction // a right click and a right double click on MyBili's picture (#361)
 	biliRightGen   int                // a right click waiting to see whether a second follows
+	blurAutoPause  bool               // streams opening while away must also start paused
 	blurResume     func()             // plays on what leaving the app paused, as it comes back
 	blurClick      blurResumeClick    // absorbs the window-activating click after cameBack auto-resumes (#510)
 	blurPip        bool               // 小窗 opened as the app was left, closed as it comes back
@@ -508,8 +513,9 @@ type app struct {
 	volume         float64 // 0 to 1
 	muted          bool
 	clear          bool    // 清屏: the video alone, without its text, rail or bullet comments
-	keepOverlay    bool    // 沉浸播放 off: Douyin's bar, caption and rail stay while it plays (#143)
-	revealOnSwitch bool    // 切换视频时显示文案: in 沉浸播放 a switch shows the caption and bar until they idle out again (#765)
+	keepOverlay     bool    // 沉浸播放 off: Douyin's bar, caption and rail stay while it plays (#143)
+	revealOnSwitch  bool    // 切换视频时显示文案: in 沉浸播放 a switch shows the caption and bar until they idle out again (#765)
+	keepIdleCaption bool    // 空闲时保留标题: in 沉浸播放 keep a single unshaded author + title line after controls hide (#795)
 	dockLabels     bool    // 侧栏显示文字: the dock's names stay under its icons (#151)
 	theater        bool    // 网页全屏: the video fills the window, the dock and bars away
 	theaterPrev    bool    // theater as it was when full screen came on, which leaving it by toggle restores (#24)
@@ -524,7 +530,8 @@ type app struct {
 	lastMinW       int     // last modeMinSize width seen by syncMinSize
 	regularSize    [2]int  // the window's size as the regular layout last had it
 	minSize        [2]int  // the least size last given the window
-	qualityOpen    bool    // the bar's menus
+	barMoreOpen    bool    // the bar's menus
+	qualityOpen    bool
 	speedOpen      bool
 	volumeOpen     bool
 	chaptersOpen   bool
@@ -726,8 +733,9 @@ type app struct {
 	brandHoverAt        time.Time               // last pointer hover over brand-cluster for quick sibling tab linger
 	groupLast           [modeGroupCount]appMode // last active mode remembered per mode group
 	groupLastSet        [modeGroupCount]bool
-	modes               modeLayout    // their order and the ones hidden from the lists (#197)
-	dyDock              dyDockLayout  // Douyin's left sidebar order and hidden entries (#449)
+	modes               modeLayout // their order and the ones hidden from the lists (#197)
+	dyDock              dockLayout
+	biliSidebar         dockLayout
 	edge                modeDock      // the mode switcher out of the window's left edge
 	dockOff             bool          // 边缘浮窗 off: the left edge brings no dock out
 	dragTrack           modeDragTrack // a mode dragged out of the menu or the dock, to go beside (split_drag.go)
@@ -1283,13 +1291,31 @@ func historyMatches(src dy.Pager[dy.Video], words []string, scanned func(int)) d
 
 // showTab shows 精选's tab id, as it was left if it was open before.
 func (a *app) showTab(id int) {
+	a.selectPickTab(id)
+	a.root(a.picks)
+}
+
+func (a *app) selectPickTab(id int) {
+	if a.tabPages == nil {
+		a.tabPages = make(map[int]*page)
+	}
 	p := a.tabPages[id]
 	if p == nil {
 		p = picksPage(a.c, "精选", id)
 		a.tabPages[id] = p
 	}
 	a.tab, a.picks = id, p
-	a.root(p)
+}
+
+func (a *app) setHiddenPickTabs(ids []int) {
+	a.hiddenPickTabs, _ = dy.NormalizeHiddenTabs(ids)
+	if slices.Contains(a.hiddenPickTabs, a.tab) {
+		active := len(a.pages) > 0 && a.pages[0] == a.picks
+		a.selectPickTab(dy.VisibleTabs(a.hiddenPickTabs)[0].ID)
+		if active {
+			a.root(a.picks)
+		}
+	}
 }
 
 // like likes s's video, or takes the like back: at once on screen, then on
@@ -1828,6 +1854,13 @@ func (a *app) openShare(v dy.Video) {
 			log.Printf("douyin: share page not loaded ahead: %v", err)
 		}
 	}()
+}
+
+// nameMatches reports whether a search for query finds one of names, as the
+// share panels search a friend by their remark or their own nickname (#830).
+func nameMatches(query string, names ...string) bool {
+	q := strings.ToLower(strings.TrimSpace(query))
+	return q == "" || slices.ContainsFunc(names, func(n string) bool { return strings.Contains(strings.ToLower(n), q) })
 }
 
 func shareKey(v dy.Video, u dy.Sharee) string {
@@ -2523,6 +2556,7 @@ type sheet struct {
 	verified  bool // Douyin's verification passed for comments once: not asked again
 	list      ui.ListState
 	rows      []commentRow
+	focus     *commentFocus
 
 	threads map[string]*thread       // the replies of comments, by comment ID, once asked for
 	liking  map[string]bool          // the comments, by ID, whose like is on its way
@@ -3501,7 +3535,8 @@ func (a *app) escape() {
 		a.pluginEscape()
 		return
 	}
-	if a.dmSettingsOpen || a.subtitleOpen || a.qualityOpen || a.speedOpen || a.volumeOpen || a.chaptersOpen || a.scaleOpen || a.moreOpen || a.shareOpen {
+	if a.barMoreOpen || a.dmSettingsOpen || a.subtitleOpen || a.qualityOpen || a.speedOpen || a.volumeOpen || a.chaptersOpen || a.scaleOpen || a.moreOpen || a.shareOpen {
+		a.barMoreOpen = false
 		a.dmSettingsOpen, a.subtitleOpen, a.qualityOpen, a.speedOpen, a.volumeOpen, a.chaptersOpen, a.scaleOpen, a.moreOpen, a.shareOpen = false, false, false, false, false, false, false, false, false
 		return
 	}
@@ -4016,6 +4051,7 @@ func (a *app) open(p *page) {
 	}
 	a.pages = append(a.pages, p)
 	a.sheet = nil
+	a.barMoreOpen = false
 	a.chaptersOpen = false
 	a.scaleOpen = false
 	a.paused = false
@@ -4335,6 +4371,7 @@ func (a *app) loadAccount() {
 // A grid page playing goes back to its covers first.
 func (a *app) back() {
 	a.mentionSeq++
+	a.barMoreOpen = false
 	a.chaptersOpen = false
 	a.scaleOpen = false
 	if p := a.cur(); p.grid && p.playing {
@@ -4572,33 +4609,40 @@ func fileName(platform string, v dy.Video) string {
 	return platform + "-" + name + "-" + v.ID + ".mp4"
 }
 
-var qualityRank = map[string]int{"4K": 5, "2K": 4, "1080P": 3, "720P": 2, "540P": 1}
+var qualityChoices = []string{"智能", "最高画质", "8K", "4K", "2K", "1080P", "720P", "540P"}
+var dyLiveQualityChoices = []string{"智能", "最高画质", "原画", "蓝光", "超清", "高清", "标清", "流畅"}
+
+// Douyin lists streams finest first. A fixed tier caps the choice.
+func qualityFits(name, want string, choices []string) bool {
+	if want == "" || want == "智能" {
+		return false
+	}
+	if want == "最高画质" || name == want {
+		return true
+	}
+	i := slices.Index(choices, want)
+	return i >= 0 && slices.Index(choices, name) > i
+}
 
 // videoQuality is what v plays in for the definition chosen: the one named,
 // else the best below it, as 1080P for 4K where the video has none, else
 // Douyin's pick (智能), which has no name. The bar shows its name.
 func videoQuality(v dy.Video, quality string) dy.Quality {
-	pick := dy.Quality{URL: v.PlayURL, BackupURLs: v.PlayBackupURLs}
-	if quality == "" || quality == "智能" {
-		return pick
-	}
 	for _, q := range v.Qualities {
-		if q.Name == quality {
+		if qualityFits(q.Name, quality, qualityChoices) {
 			return q
 		}
 	}
-	if want := qualityRank[quality]; want > 0 {
-		var best dy.Quality
-		for _, q := range v.Qualities {
-			if r := qualityRank[q.Name]; r > 0 && r <= want && r > qualityRank[best.Name] {
-				best = q
-			}
-		}
-		if best.URL != "" {
-			return best
+	return dy.Quality{URL: v.PlayURL, BackupURLs: v.PlayBackupURLs}
+}
+
+func preferredLiveStream(live *dy.Live, quality string) *dy.LiveStream {
+	for i := range live.Streams {
+		if qualityFits(live.Streams[i].Name, quality, dyLiveQualityChoices) {
+			return &live.Streams[i]
 		}
 	}
-	return pick
+	return nil
 }
 
 func liveCandidates(v dy.Video, quality string, preferH264 bool) []string {
@@ -4639,13 +4683,8 @@ func liveCandidates(v dy.Video, quality string, preferH264 bool) []string {
 		}
 		return add(u)
 	}
-	if quality != "" && quality != "智能" {
-		for _, st := range v.Live.Streams {
-			if st.Name == quality {
-				addStream(st)
-				break
-			}
-		}
+	if st := preferredLiveStream(v.Live, quality); st != nil {
+		addStream(*st)
 	}
 	hasH264 := false
 	if preferH264 {
@@ -5224,6 +5263,7 @@ func (a *app) moveVideo(p *page, i, d int, now time.Time) {
 		p.worksFeed.stepUp, p.worksFeed.stepUpPage, p.worksFeed.stepUpFrom = false, nil, ""
 	}
 	a.lastNav = now
+	a.barMoreOpen = false
 	a.chaptersOpen = false
 	a.scaleOpen = false
 	prev := a.sheet
@@ -5288,7 +5328,12 @@ func (a *app) followWhileMinimized(w *mygo.Window) {
 		a.syncFollowAway()
 	}
 	w.OnMinimize(func() { setMin(true) })
-	w.OnRestore(func() { setMin(false) })
+	w.OnRestore(func() {
+		setMin(false)
+		if isMain {
+			a.restoreExternalTray()
+		}
+	})
 	w.OnBlur(func() { setBlur(true) })
 	w.OnFocus(func() { setBlur(false) })
 	w.OnClosed(func() {
@@ -6161,6 +6206,7 @@ func Run() error {
 	var cliQueue cliInbox
 	mygo.App.OnSecondInstance(func(args []string, _ string) { cliQueue.push(args) })
 	startLog(logDir()) // after the lock: a second instance would rotate the first's log
+	media.SyncLoopbackProxy()
 	var (
 		c   *dy.Client
 		err error
@@ -6254,6 +6300,7 @@ func Run() error {
 		// mygo.App.Run points SetCrashOutput at PathLogs/crash.log (MyDouyin/logs);
 		// restore Douyin/logs/crash.log so crashes and diagnostics stay together.
 		setCrashLog(logDir())
+		syncLinuxWindowButtons()
 		if f := stallFile(); f != "" {
 			go watchMainThread(context.Background(), func(fn func()) { go mygo.RunOnMain(fn) }, f, mainStallAfter)
 		}
@@ -6280,6 +6327,9 @@ func Run() error {
 		// Restore local account state after a.win exists so Bilibili's image
 		// cache initializes with releasePixels enabled.
 		a.restoreLocalAccounts()
+		// Install the CCTV H5E decryptor; its hidden WebView is created on
+		// the first encrypted CCTV segment, never unless one is played.
+		a.installCCTVH5E()
 		// loadSettings ran before the window, when applyThemeSource could not
 		// reach the native parts: without this, Windows' caption buttons are
 		// drawn for the system's appearance, black on a dark page (#57, #59).
@@ -6316,7 +6366,13 @@ func Run() error {
 		})
 		a.win.OnFocus(a.cameBack)
 		a.followWhileMinimized(a.win)
-		a.win.OnMinimize(func() { a.post(a.minimizedToTray) }) // out of the minimize's own messages
+		a.win.OnMinimize(func() {
+			a.post(func() {
+				if a.awayMainMin { // a Dock may already have restored the window
+					a.minimizedToTray()
+				}
+			})
+		})
 		a.win.OnClosed(a.shutdownBeforeDestroy)
 		a.win.OnLeaveFullScreen(func() {
 			a.syncAlwaysOnTop()

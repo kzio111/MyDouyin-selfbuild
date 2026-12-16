@@ -439,6 +439,9 @@ func (bp *biliPlayer) currentCID() int64 {
 	if ep, ok := bp.currentPGCEpisode(); ok && ep.CID > 0 {
 		return ep.CID
 	}
+	if bp.pgcWantEPID > 0 {
+		return 0 // A retry must resolve the episode before using any archive CID.
+	}
 	if pg, ok := bp.currentPart(); ok && pg.CID > 0 {
 		return pg.CID
 	}
@@ -652,6 +655,9 @@ func (a *app) biliApplyVolume(gain float64, muted bool) {
 	if a.bili.player != nil {
 		a.bili.player.applyVolume(gain, muted)
 	}
+	if pv := a.bili.preview; pv != nil {
+		pv.player.applyVolume(gain, muted || !pv.sound)
+	}
 	for _, w := range a.bili.windows {
 		if w != nil && w.player != nil {
 			w.player.applyVolume(w.sound())
@@ -733,18 +739,14 @@ func (a *app) biliNewVideoPlayer(b *biliApp, owner *biliWindow, v bili.Video, re
 		}
 	}
 
-	drawerTab := biliDrawerTabComments
-	if pl != nil {
-		drawerTab = biliDrawerTabPlaylist
-	}
 	bp := &biliPlayer{
 		owner:        owner,
 		video:        v,
 		detail:       bili.VideoDetail{Video: v},
 		playlist:     pl,
 		wantQN:       biliPreferredQN(b),
-		drawerTab:    drawerTab,
-		autoTab:      pl == nil && keepDrawerFrom == nil,
+		drawerTab:    biliDrawerTabComments,
+		autoTab:      keepDrawerFrom == nil,
 		activeSubIdx: -1,
 		resume:       max(0, resume),
 		resumeHint:   hint,
@@ -853,6 +855,14 @@ func (a *app) biliLoadDetail(bp *biliPlayer) {
 			bp.detailLoading = false
 			if err != nil {
 				bp.detailErr = err.Error()
+				return
+			}
+			if detail.EPID > 0 {
+				// A card with a CID may already have started a regular stream.
+				bp.releasePlayer()
+				bp.errMsg = ""
+				bp.pgcWantEPID = detail.EPID
+				a.biliLoadPGCDetail(bp)
 				return
 			}
 			bp.detailLoaded = true

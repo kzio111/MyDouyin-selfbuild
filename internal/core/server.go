@@ -16,6 +16,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 
+	"douyin/internal/dy"
 	"douyin/internal/hub"
 	"douyin/internal/netproxy"
 )
@@ -98,6 +99,9 @@ func (c *Core) routes() http.Handler {
 	mode("GET /api/v1/tvbox/live/groups", c.tvLiveGroups)
 	mode("GET /api/v1/fanqie/chapter", c.fqChapter)
 	mode("POST /api/v1/fanqie/progress", c.fqProgress)
+	mode("GET /api/v1/fanqie/audio/tones", c.fqAudioTones)
+	mode("GET /api/v1/fanqie/audio/play", c.fqAudioPlay)
+	mode("POST /api/v1/fanqie/audio/stream", c.fqAudioStream)
 	mode("DELETE /api/v1/hongguo/reservations", c.hgDeleteReservation)
 	mode("POST /api/v1/hongguo/sync", c.hgSync)
 	mode("GET /api/v1/douyin/dms", c.dyDMInbox)
@@ -107,6 +111,7 @@ func (c *Core) routes() http.Handler {
 	mode("GET /api/v1/auth/{mode}/qr/poll", c.qrPoll)
 	mode("POST /api/v1/auth/{mode}/import", c.authImport)
 	mode("POST /api/v1/auth/{mode}/logout", c.logout)
+	mode("POST /api/v1/auth/{mode}/verified", c.verified)
 	mode("GET /api/v1/auth/{mode}/accounts", c.accounts)
 	mode("POST /api/v1/auth/{mode}/accounts/{id}/switch", c.switchAccount)
 	mode("DELETE /api/v1/auth/{mode}/accounts/{id}", c.removeAccount)
@@ -575,6 +580,32 @@ func (c *Core) closePlay(r *http.Request) (any, error) {
 	return map[string]bool{"ok": true}, nil
 }
 
+func (c *Core) sessionScope(id string) *PlayScope {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil
+	}
+	c.mu.Lock()
+	var found *PlayScope
+	for _, s := range c.sessions {
+		if s.id == id {
+			found = s
+			break
+		}
+	}
+	c.mu.Unlock()
+	if found == nil {
+		return nil
+	}
+	found.mu.Lock()
+	released := found.released
+	found.mu.Unlock()
+	if released {
+		return nil
+	}
+	return found
+}
+
 func (c *Core) progress(r *http.Request) (any, error) {
 	var p ProgressReport
 	if err := decodeBody(r, &p); err != nil {
@@ -922,6 +953,27 @@ func (c *Core) logout(r *http.Request) (any, error) {
 	return map[string]bool{"ok": true}, nil
 }
 
+// verifier is a mode whose reads can be held back for a verification the
+// app shows (Error.Verify); POST /auth/{mode}/verified says it passed.
+type verifier interface {
+	Verified(ctx context.Context) error
+}
+
+func (c *Core) verified(r *http.Request) (any, error) {
+	_, a, err := c.pathMode(r)
+	if err != nil {
+		return nil, err
+	}
+	v, ok := a.(verifier)
+	if !ok {
+		return nil, ErrUnsupported("该平台没有可在本机完成的验证")
+	}
+	if err := v.Verified(r.Context()); err != nil {
+		return nil, err
+	}
+	return map[string]bool{"ok": true}, nil
+}
+
 func (c *Core) emitAuth(ctx context.Context, m Mode, a adapter) {
 	st := a.Auth(ctx)
 	c.env.events.Emit(EvAuthUpdated, map[string]any{"mode": m, "signedIn": st.SignedIn, "account": st.Account})
@@ -976,14 +1028,24 @@ func (c *Core) changeAccount(r *http.Request, change func(accountSwitcher, conte
 	return accountsResponse{Accounts: as.Accounts(r.Context())}, nil
 }
 
-func (c *Core) getSettings(*http.Request) (any, error) { return c.env.settings.Get(), nil }
+// The category catalog includes hidden tabs so the client can show them again.
+// Keep it out of Settings so a PUT cannot replace or persist the catalog.
+type settingsResponse struct {
+	Settings
+	DouyinPickTabs []FilterOption `json:"douyinPickTabs"`
+}
+
+func (c *Core) getSettings(*http.Request) (any, error) {
+	return settingsResponse{c.env.settings.Get(), dyPicksFilter(dy.Tabs).Options}, nil
+}
 
 func (c *Core) putSettings(r *http.Request) (any, error) {
 	raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 	if err != nil {
 		return nil, err
 	}
-	return c.applySettings(raw)
+	s, err := c.applySettings(raw)
+	return settingsResponse{s, dyPicksFilter(dy.Tabs).Options}, err
 }
 
 // applySettings patches the settings and hands a changed proxy to the

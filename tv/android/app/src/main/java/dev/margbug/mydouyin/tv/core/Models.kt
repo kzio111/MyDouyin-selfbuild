@@ -3,6 +3,8 @@ package dev.margbug.mydouyin.tv.core
 import androidx.annotation.DrawableRes
 import dev.margbug.mydouyin.tv.R
 import java.util.concurrent.ConcurrentHashMap
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -252,6 +254,9 @@ data class ChannelsResponse(
 @Serializable
 data class FilterOption(val value: String, val label: String)
 
+/** The Picks feed represents 全部 with an empty filter value, settings with ID 0. */
+val FilterOption.pickId: Int get() = value.ifEmpty { "0" }.toInt()
+
 @Serializable
 data class FilterGroup(val key: String, val label: String, val options: List<FilterOption> = emptyList())
 
@@ -418,6 +423,8 @@ data class PlaySession(
     val authorId: String = "",
     val authorAvatar: String = "",
     val cover: String = "",
+    /** The uploader's description (Bili videos, #811). */
+    val description: String = "",
     val isLive: Boolean = false,
     val isVertical: Boolean = false,
     val aspectRatio: Float = 16f / 9f,
@@ -695,6 +702,86 @@ data class ReadChapter(
 data class ReadProgress(val bookId: String, val itemId: String, val paragraph: Int)
 
 @Serializable
+data class FanqieAudioTone(
+    val id: Long = 0L,
+    val title: String = "",
+    val displayName: String = "",
+    val description: String = "",
+    val badge: String = "",
+    val multiTone: Boolean = false,
+    val gender: Int = 0,
+) {
+    val label: String get() = displayName.ifBlank { title }.ifBlank { "音色 $id" }
+}
+
+@Serializable
+data class FanqieAudioTones(
+    val bookId: String = "",
+    val defaultToneId: Long = 0L,
+    val ttsStatus: String = "",
+    val tones: List<FanqieAudioTone> = emptyList(),
+)
+
+@Serializable
+data class FanqieAudioPlay(
+    val sessionId: String = "",
+    val bookId: String = "",
+    val itemId: String = "",
+    val toneId: Long = 0L,
+    val toneTitle: String = "",
+    val streamUrl: String = "",
+    val durationMs: Long = 0L,
+    val codec: String = "",
+    val bitrate: Int = 0,
+    val size: Long = 0L,
+    val expiresAt: String? = null,
+)
+
+@OptIn(ExperimentalSerializationApi::class)
+@Serializable
+data class FanqieAudioStreamRequest(
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val sessionId: String = "",
+    val bookId: String = "",
+    val itemId: String = "",
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val toneId: Long = 0L,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val taskId: String = "",
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val isLocalBook: Boolean = false,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val blockReaderSentencePart: Boolean = false,
+)
+
+@Serializable
+data class FanqieAudioStreamSegment(
+    val partNo: Int = 0,
+    val sentenceIndex: Int = 0,
+    val durationMs: Long = 0L,
+    val predictDurationMs: Long = 0L,
+    val streamUrl: String = "",
+    val paraIndex: Int = 0,
+    val hasParaIndex: Boolean = false,
+    val startOffset: Int = 0,
+    val endOffset: Int = 0,
+    val text: String = "",
+)
+
+@Serializable
+data class FanqieAudioStream(
+    val sessionId: String = "",
+    val bookId: String = "",
+    val itemId: String = "",
+    val toneId: Long = 0L,
+    val toneTitle: String = "",
+    val offAudio: FanqieAudioPlay? = null,
+    val taskId: String = "",
+    val segments: List<FanqieAudioStreamSegment> = emptyList(),
+    val isEnd: Boolean = false,
+    val status: Int = 0,
+    val reqGapMs: Int = 0,
+    val predictDurationMs: Long = 0L,
+    val startSentenceIndex: Int = 0,
+    val notSupportAudioSync: Boolean = false,
+)
+
+@Serializable
 data class AuthModeStatus(
     val signedIn: Boolean = false,
     val account: String = "",
@@ -777,6 +864,8 @@ data class TvSettings(
     val skipLive: Boolean = false,
     /** 抖音 tabs, by channel id, left out of its top bar; one always stays (#753). */
     val hiddenDouyinChannels: List<String> = emptyList(),
+    val hiddenDouyinPickTabs: List<Int> = emptyList(),
+    val douyinPickTabs: List<FilterOption> = emptyList(),
     /** 抖音's search shows no 热搜 (#753). */
     val hideDouyinHot: Boolean = false,
     @SerialName("autoNext") val autoplayNext: Boolean = true,
@@ -930,7 +1019,20 @@ data class WebDavResult(val logins: Int = 0)
 data class ProxyUpdate(val proxyUrl: String)
 
 @Serializable
-data class ErrorDetail(val code: String = "", val message: String = "", val action: ErrorAction = ErrorAction.NONE)
+data class ErrorDetail(
+    val code: String = "",
+    val message: String = "",
+    val action: ErrorAction = ErrorAction.NONE,
+    /** With code `need_verify`: a verification this device can show itself (#761). */
+    val verify: VerifyChallenge? = null,
+)
+
+/**
+ * A read the platform held back for its verification (internal/core/errors.go VerifyChallenge): show [pageUrl],
+ * fetch [probeUrl] from it until the answer is no longer held back, then `POST /auth/{mode}/verified` and retry.
+ */
+@Serializable
+data class VerifyChallenge(val pageUrl: String = "", val probeUrl: String = "")
 
 @Serializable
 data class ErrorBody(val error: ErrorDetail = ErrorDetail())
