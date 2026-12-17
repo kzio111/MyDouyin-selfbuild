@@ -78,7 +78,10 @@ var enTextSettings = map[string]string{
 	"通知铃铛的未读数只算评论、回复与关注，下次启动生效": "The bell counts only comments, replies and follows; takes effect on next launch",
 	"默认展开抖音直播互动面板":              "Open Douyin live chat by default",
 	"默认展开抖音直播互动面板开关":            "Open Douyin live chat by default toggle",
-	"在直播间手动开关面板也会更新此设置":         "Opening or closing chat in a live room also updates this setting",
+	"点赞 / 收藏操作提示":               "Like & favorite toasts",
+	"点赞 / 收藏操作提示开关":             "Like & favorite toasts toggle",
+	"抖音点赞、收藏及取消时弹出「已点赞」「已收藏」等提示；关闭后图标与数量照常变化，操作失败仍会提示": "Show a toast such as \"Liked\" or \"Favorited\" when you like, favorite or undo either on Douyin. When off, the icons and counts still update, and failures are still reported",
+	"在直播间手动开关面板也会更新此设置": "Opening or closing chat in a live room also updates this setting",
 	"互动面板位置": "Comments & chat position",
 	"抖音和 B 站的评论区在视频右侧还是下方展开；下方展开时拖动分隔条调高度，适合竖屏": "Show Douyin and Bilibili comments to the right of the video or below it. When below, drag the divider to resize; good for vertical videos",
 	"下方":       "Below",
@@ -316,11 +319,10 @@ var enTextSettings = map[string]string{
 	"老板键":                 "Boss key",
 	"窗口快捷键":               "Window shortcuts",
 	"系统快捷键":               "System shortcuts",
-	"上一个/下一个":             "Previous/next",
 	"快捷键列表":               "Shortcut list",
-	"↑ / ↓  或  W / S":     "↑ / ↓  or  W / S",
-	"上一个/下一个（红果：上一集/下一集，刷剧里换一部或换一集）": "Previous/next (Hongguo: previous/next episode; in Binge, next drama or episode)",
-	"缩放画面（抖音与直播），放大后左键拖动画面":          "Zoom the picture (Douyin and live); zoomed in, drag with the left button to move it",
+	"上一个视频 / 上一集":         "Previous video / episode",
+	"下一个视频 / 下一集":         "Next video / episode",
+	"缩放画面（抖音与直播），放大后左键拖动画面": "Zoom the picture (Douyin and live); zoomed in, drag with the left button to move it",
 	"⌘ + 滚轮":      "⌘ + wheel",
 	"Ctrl + 滚轮":   "Ctrl + wheel",
 	"抖音 / TikTok": "Douyin / TikTok",
@@ -697,10 +699,31 @@ var enTextSettings = map[string]string{
 	"音量上限选择":        "Maximum volume",
 	"所有播放器的音量可调到上限，超出 100% 的部分经软限幅防爆音；部分音源受系统播放器限制仍为 100%": "Every player's volume goes up to the maximum; a soft limiter keeps the part over 100% from clipping. Some sources stay at 100% where the system player allows no more",
 
-	// 播放时鼠标右键切换全屏 (#963)
-	"播放时鼠标右键切换全屏 / 退出全屏": "Right-click the video to enter / exit full screen",
-	"在播放画面上单击右键进入或退出全屏，画面上的右键菜单不再弹出；B 站另设了「B 站画面右键单击 / 双击」时以 B 站设置为准": "A right click on a playing video enters or exits full screen instead of opening the picture's menu. Bilibili's own right-click actions on the picture take precedence when set",
-	"鼠标右键切换全屏开关": "Right-click full screen toggle",
+	// 播放画面鼠标右键 / 中键单击 (#963)
+	"播放画面鼠标右键单击": "Right-click on the video",
+	"在播放画面上单击右键进入或退出全屏 / 网页全屏，画面上的右键菜单不再弹出；B 站另设了「B 站画面右键单击 / 双击」时以 B 站设置为准": "A right click on a playing video enters or exits full screen or web full screen instead of opening the picture's menu. Bilibili's own right-click actions on the picture take precedence when set",
+	"鼠标右键动作选择":                   "Right-click action on the video",
+	"鼠标右键切换全屏开关":                 "Right-click toggles full screen",
+	"播放画面鼠标中键（滚轮键）单击":            "Middle-click (wheel button) on the video",
+	"在播放画面上按一下滚轮键进入或退出全屏 / 网页全屏": "Press the wheel button on a playing video to enter or exit full screen or web full screen",
+	"鼠标中键动作选择":                   "Middle-click action on the video",
+	"切换全屏":                       "Toggle full screen",
+	"切换网页全屏":                     "Toggle web full screen",
+
+	// 播放画面鼠标滚轮 (#972)
+	"播放画面鼠标滚轮": "Mouse wheel on the video",
+	"抖音与 TikTok 播放画面上滚动滚轮的作用，左右分控以画面中线为界；按住 Alt 滚动临时改为另一种操作，评论区等画面外的区域照常滚动": "What turning the wheel over a Douyin or TikTok video does; the split choices divide the picture at its middle. Hold Alt while turning to do the other action for the moment. The comments and everything else outside the picture scroll as usual",
+	"播放画面鼠标滚轮选择":  "Mouse wheel action on the video",
+	"切换视频":        "Switch videos",
+	"调节音量":        "Change volume",
+	"左切视频 / 右调音量": "Left switches videos, right changes volume",
+	"左调音量 / 右切视频": "Left changes volume, right switches videos",
+
+	// 竖屏宽屏三栏布局 (#982)
+	"竖屏宽屏三栏布局": "Three columns for portrait videos",
+	"抖音窗口足够宽且播放竖屏视频时，左栏常驻相关推荐或合集、右栏常驻评论区，点头像或按 F 在右栏原位切到 TA的作品；横屏视频、窗口变窄或互动面板在下方时收起左栏": "When the Douyin window is wide enough and a portrait video plays, the left column keeps related videos or the series and the right column keeps the comments; the avatar or F switches the right column to the author's videos in place. A landscape video, a narrow window or comments below the video fold the left column away",
+	"竖屏宽屏三栏布局开关": "Three columns for portrait videos toggle",
+	"左栏宽度分隔条":    "Left column width divider",
 
 	// Ctrl + 鼠标滚轮缩放界面 (#965)
 	"允许 Ctrl + 鼠标滚轮缩放界面": "Ctrl + mouse wheel zooms the interface",

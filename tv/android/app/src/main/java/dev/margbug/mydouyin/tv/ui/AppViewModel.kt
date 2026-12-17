@@ -325,6 +325,7 @@ private const val PREF_HONGGUO_LIST = "hongguoList"
 private const val PREF_YOUTUBE_LIST = "youtubeList"
 private const val PREF_SHORT_COVERS_LARGE = "shortCoversLarge"
 private const val PREF_DOUYIN_RECOMMEND_GRID = "douyinRecommendGrid"
+private const val PREF_COMMENT_SWIPE_GESTURES = "commentSwipeGestures"
 private const val PREF_TABLET_SIDEBAR_COLLAPSED = "tabletSidebarCollapsed"
 
 /** The id of 媒体库's 稍后观看 shelf (yt.BrowseWatchLater). */
@@ -872,6 +873,9 @@ data class PairUi(val peer: CompanionPeer, val code: String = "", val busy: Bool
 
 data class ToastUi(val message: String, val level: ToastLevel, val id: Long)
 
+/** 3 s, longer for a message with steps to follow (#221's WebView guide), up to 10 s. */
+internal fun toastDurationMs(message: String): Long = (message.length * 100L).coerceIn(3_000L, 10_000L)
+
 data class DiskUi(val sourceId: String, val sourceName: String, val path: List<String> = listOf("/"), val entries: Load<List<DiskEntry>> = Load.Loading)
 
 /** A phone can open the remote's QR code only when it names the TV's LAN address, not loopback (#306). */
@@ -1097,6 +1101,15 @@ class AppViewModel internal constructor(
     fun toggleDouyinRecommendGrid() {
         douyinRecommendGrid = !douyinRecommendGrid
         modePreferences.edit().putBoolean(PREF_DOUYIN_RECOMMEND_GRID, douyinRecommendGrid).apply()
+    }
+
+    /** Sideways swipes over Douyin's comments: right closes them, left opens the author (#983). On by default. */
+    var commentSwipeGestures by mutableStateOf(modePreferences.getBoolean(PREF_COMMENT_SWIPE_GESTURES, true))
+        private set
+
+    fun updateCommentSwipeGestures(on: Boolean) {
+        commentSwipeGestures = on
+        modePreferences.edit().putBoolean(PREF_COMMENT_SWIPE_GESTURES, on).apply()
     }
 
     /** True when [channelId] of the current mode is Douyin 推荐 shown as a grid (#936). */
@@ -1582,10 +1595,15 @@ class AppViewModel internal constructor(
                 val closing = playback.session
                 closing?.let(::syncDetailWatched)
                 playback.close()
-                if (closing?.source == Mode.HONGGUO) viewModelScope.launch {
-                    playback.hongguoReport?.join()
-                    refreshHongguoHistory()
-                    detail?.card?.takeIf { it.source == Mode.HONGGUO && it.id == closing.id }?.let(::fetchDetail)
+                // 继续观看 shows what was just watched once its last report has landed (#979).
+                if (closing != null && !closing.isLive) viewModelScope.launch {
+                    playback.lastReport?.join()
+                    if (closing.source == Mode.HONGGUO) {
+                        refreshHongguoHistory()
+                        detail?.card?.takeIf { it.source == Mode.HONGGUO && it.id == closing.id }?.let(::fetchDetail)
+                    } else {
+                        refreshHistory()
+                    }
                 }
                 playbackQueue = null
                 liveList = null
@@ -1703,7 +1721,7 @@ class AppViewModel internal constructor(
         val t = ToastUi(message, level, SystemClock.uptimeMillis())
         toast = t
         viewModelScope.launch {
-            delay(3_000)
+            delay(toastDurationMs(message))
             if (toast?.id == t.id) toast = null
         }
     }
@@ -2190,10 +2208,17 @@ class AppViewModel internal constructor(
                 val cards = list.filter { phoneCardRouteFor(it) == PhoneCardRoute.LONG_PLAYER }.ifEmpty { listOf(card) }
                 playbackQueue = PlaybackQueue(cards, cards.indexOf(card).coerceAtLeast(0), feedKey)
                 playOrigin = card
-                if (card.episode == 0 && card.totalEpisodes > 1) playSeriesAtResume(card) else play(requestFor(card), live = false)
+                if (opensAtSeriesResume(card)) playSeriesAtResume(card) else play(requestFor(card), live = false)
             }
         }
     }
+
+    /**
+     * Whether [card] opens where the core's detail says its series was left: it names no episode, and it
+     * says it has several or is a plugin's (懂片帝), whose search and feed cards do not count episodes (#979).
+     */
+    private fun opensAtSeriesResume(card: MediaCard): Boolean = card.episode == 0 &&
+        (card.totalEpisodes > 1 || (card.totalEpisodes == 0 && (card.source == Mode.DONGPIAN || modeInfo(card.source).isPlugin)))
 
     /** A series card that names no episode resumes where the core's detail says it was left (iOS `startEpisodeIndex == nil`). */
     private fun playSeriesAtResume(card: MediaCard) {
@@ -2780,7 +2805,7 @@ class AppViewModel internal constructor(
         stopReaderAudio()
         resolveJob?.cancel()
         resolveJob = viewModelScope.launch {
-            if (request.source == Mode.HONGGUO) playback.hongguoReport?.join()
+            if (request.source == Mode.HONGGUO) playback.lastReport?.join()
             val key = prefetchKey(request)
             var pending = prefetched.remove(key)
             try {
@@ -3246,7 +3271,7 @@ class AppViewModel internal constructor(
         if (key in prefetched || key in prefetchInFlight) return
         val c = client ?: return
         val flight = viewModelScope.async(start = CoroutineStart.LAZY) {
-            if (req.source == Mode.HONGGUO) playback.hongguoReport?.join()
+            if (req.source == Mode.HONGGUO) playback.lastReport?.join()
             val result = runCatching { c.play(req) }
             if (prefetchInFlight[key] === coroutineContext[Job]) {
                 prefetchInFlight.remove(key)
@@ -4604,6 +4629,7 @@ class AppViewModel internal constructor(
             refreshAuth()
             loadModes()
             invalidateMode(m)
+            if (current.searchQuery != null) retrySearch()
         }
     }
 
