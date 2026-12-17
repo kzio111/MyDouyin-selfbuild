@@ -132,20 +132,29 @@ func (s *pluginBookSource) Chapter(ctx context.Context, bookID, itemID string) (
 	}
 	book, _ := s.summary(bookID)
 	var images map[int]fq.ChapterImage
+	var inline map[int][]fq.ChapterImage
 	for _, im := range ch.Images {
 		if im.Index < 0 || im.Index >= len(ch.Paragraphs) || im.URL == "" {
+			continue
+		}
+		pic := fq.ChapterImage{URL: im.URL, Ratio: im.Ratio}
+		if im.Inline {
+			if inline == nil {
+				inline = map[int][]fq.ChapterImage{}
+			}
+			inline[im.Index] = append(inline[im.Index], pic)
 			continue
 		}
 		if images == nil {
 			images = map[int]fq.ChapterImage{}
 		}
-		images[im.Index] = fq.ChapterImage{URL: im.URL, Ratio: im.Ratio}
+		images[im.Index] = pic
 	}
 	return &fq.ChapterContent{
 		BookID: bookID, ItemID: ch.ItemID, SourceID: pluginBookSourceID(s.inst.ID()),
 		Title: ch.Title, BookName: book.Title, Author: book.Author,
 		Order: ch.Index + 1, PrevItemID: ch.PrevID, NextItemID: ch.NextID,
-		Paragraphs: ch.Paragraphs, Images: images, Locked: ch.Locked, LockReason: ch.Notice,
+		Paragraphs: ch.Paragraphs, Images: images, InlineImages: inline, Locked: ch.Locked, LockReason: ch.Notice,
 		SourceName: s.inst.Manifest().Label,
 	}, nil
 }
@@ -204,6 +213,13 @@ func (a *app) pluginOpenReaderWork(p *pluginApp, card plugin.CatalogCard) {
 	saved, hasSaved := f.shelfLookup(src, bookID)
 	hasSaved = hasSaved && saved.LastItemID != ""
 	go func() {
+		if card.Title == "" || card.PosterURL == "" {
+			// The reading record takes the book's title and cover from here:
+			// a card without them (a record that never had one) is completed.
+			ctx, cancel := context.WithTimeout(context.Background(), pluginRequestTimeout)
+			_, _ = bs.BookDetail(ctx, bookID)
+			cancel()
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), pluginRequestTimeout)
 		ch, err := cr.ReadChapter(ctx, bookID, "")
 		cancel()

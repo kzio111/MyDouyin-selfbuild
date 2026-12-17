@@ -1,5 +1,84 @@
 # PROGRESS
 
+## MyXHS 评论滚到底自动加载下一页（2026-12-17）
+
+- 笔记页的评论不用再点「展开更多评论」：滚到底部附近会自动加载下一页，和网页一样。用的是瀑布流同一套 `autoPager`（底部进入视口 300ms 后请求，空页连续几次就停）。按钮还保留，加载失败或停下来时可以手动点（`pluginNoteComments`，`pluginComments.auto`）。楼中楼的「展开 N 条回复」还是手动点，网页也是这样。测试 `TestWaterfallNoteCommentsLoadAsTheyScroll`：三页评论只靠滚动就全部加载完；去掉这个改动就失败。
+
+## MyXHS 再点一次「发现」或当前频道 tab 会刷新（2026-12-17）
+
+- 侧栏的频道（发现、视频、我）已经选中时再点一次，或者顶部已选中的 tab（推荐、穿搭…）再点一次，会从第一页重新加载（推荐流会换一批），并回到顶部（`pluginWaterfallSelect` → `pluginWaterfallRefresh`）。和其他模式的侧栏一样：点已选中的项就是刷新。测试 `TestWaterfallPressedAgainRefreshes`（去掉这个改动就失败）。
+
+## MyXHS 返回不再重新加载封面；标题表情和话题；别人的主页、@、话题可点（2026-12-17）
+
+- **返回时封面重新加载**：插件的图片缓存用的是默认上限（48 张、12MB 解码后像素）。一屏瀑布流就有 20 多张封面（每张约 1.2MB）加 20 多个头像，打开笔记时的大图（最多约 8MB）一进来，封面就全被挤掉，返回后只能一张张重新加载。和 B 站 #349 是同一个问题。现在 waterfall 插件的上限改成 240 张、64MB（`pluginWaterfallPictureKeep/Budget`，`initImages`）。卡片上的头像和笔记页的头像共用一个缓存键（`@cmav:`，96），不再下载两次。测试 `TestWaterfallKeepsCoversAcrossANote`：24 张真实 JPEG 封面，打开笔记再返回，封面一张不少、没有一张被重新下载；改回默认上限时，12 张只剩 3 张。
+- **文字排版**（`pluginNoteText`，`plugin_people.go`）：标题、正文、评论、回复、瀑布流卡片标题都改用它。`[xxR]` 表情显示成图片，`#话题[话题]#` 显示成蓝色 `#话题`，`@昵称` 是蓝色链接。点话题按话题名搜索，点 @ 打开那个人的主页。卡片标题里的话题和 @ 只上色，不能点（点卡片就是打开笔记）。写法照 B 站评论：在 RichText 里内嵌 `ui.Link`。
+- **别人的主页**：笔记页作者（头像和昵称）、评论和回复的作者（头像和昵称）、瀑布流卡片上的作者都可以点，点开的页面压在当前页上面，返回会回到原来的页面。主页头部用插件新钩子 `userProfile`（契约 `plugin.Profiler`），接口是网页同款 `user/otherinfo`：头像、昵称、小红书号、IP 属地、简介、关注、粉丝、获赞与收藏，还有「关注」按钮（`Interact("user:<id>:<token>", follow)`，不是自己时才显示）。下面是 TA 的笔记瀑布流，用 `BrowseCatalog` 的 list `user:<id>:<xsec_token>`，接口是 `user_posted`（`xsec_source=pc_note`），按 cursor 翻页。
+- **契约**：`CatalogCard.AuthorID/AuthorToken`；`NoteSocial.AuthorToken/AtUsers`；`CommentItem.AuthorID/AuthorToken/AtUsers`；`NoteUser`、`UserList()`、`UserProfile`、`Profiler`。`clone.go` 已覆盖这些新字段。xhs 插件从笔记 `at_user_list`、评论 `at_users` 和 `user_info` 里取 `user_id` 和 `xsec_token`（字段名是线上实测的）。
+- **测试**：`TestXHSPeoplePages`（作者、@、评论作者的 id 和 token；otherinfo 的解析；user_posted 带 token 翻两页；从主页关注时请求的是那个用户）、`TestWaterfallPeopleAndLinks`（标题里的表情和话题；点 @、作者、卡片作者都打开对应主页，头部和笔记都对，返回回到笔记；点话题会搜索）。开发版里看到话题显示成蓝色；开发版窗口当时主人在用，所以没有点进主页截图。
+
+## MyWXRead：分类页里搜索、继续阅读封面和条数（2026-12-17）
+
+- 分类页里搜索返回分类的书：书单页和搜索页是同一种页（`pluginPageSearch`），在书单页搜索时沿用这一页只改了 `query`，`list` 还在，而 `list` 优先。现在书单页上的搜索另开一页，返回键回到分类（`pluginSearchFor`）；扫码登录后重建页面也带上 `list`。
+- 继续阅读没封面：记录的书名、封面取自打开它的卡片，没封面的记录点开后写出的新记录还是没封面，一直循环。现在卡片缺书名或封面时，打开前先取一次书籍详情（`pluginOpenReaderWork`）。
+- 继续阅读只有几本：插件自己的阅读记录（`weread-history.json`）是 a2d30db7 才开始写的。v0.3.21 读过的书只在 MyFanqie 的进度库里（`fanqie-shelf.json`，外部来源），不进继续阅读。首页加载后每次启动补一遍（`pluginFillReading`）：进度库里有、记录里没有的书补进来，缺书名或封面的从详情补上。
+- 云端：`/web/shelf/sync` 只有书架上的书，这个账号的网页书架本身也只有 1 本；`/web/readdata/*`、`/web/mine/readbook` 是 404，App 接口 `i.weread.qq.com/mine/readbook` 不认网页会话（401 登录超时）。网页版目前拿不到书架以外的阅读记录列表。
+- 验证：`TestReaderPluginHomeAndQRSignIn`（分类页搜索、返回）、`TestReaderPluginReadingTilesComplete`（旧进度补进来、无封面记录补全、无封面卡片打开后记录带封面），这四处逐一改回旧代码都会让测试失败。开发数据副本离屏加载首页：继续阅读从 3 本变成 14 本，全部带书名和封面地址。
+
+
+## MyXHS 视频笔记的滚轮也切笔记，Alt+滚轮调音量；鼠标侧键返回（2026-12-17）
+
+- **大图显示不出来**：桌面端解码图片有上限，16M 像素（`maxPicturePixels`，`internal/app/images.go:218`）。小红书原图可以到 4080×4400（约 1800 万像素），超了就显示「图片没载入」。插件统一用 `ciImageURL` 拼 ci 链接，加上 `imageView2/2/w/2560/h/2560`，长边最多 2560，小图不放大；实测《巴菲特遗嘱里还免除了牌友的债务》这张从 1.1MB 降到 0.54MB，能正常解码。笔记图和评论图都走这里。
+- **侧键实测**：在开发版窗口上用 CGEvent 发一次标准后退键（buttonNumber 3），笔记页能回到列表。主人反馈侧键没反应，当时是远程控制这台 Mac：用事件监听在 90 秒里只录到键盘事件，没有任何鼠标侧键事件，说明远程工具没把侧键转发过来，App 根本没收到。
+- 修了 `TestWaterfallNotePageAndInteract` 的一处竞态：表情是异步加载的，测试没等加载完就去检查。
+- 之前视频笔记上滚轮调音量，图文笔记上滚轮切换笔记，两边不一致。现在 waterfall 插件的视频笔记（非全屏时）也用 `pluginNoteWheel` 切上一篇/下一篇，按住 Alt 再滚才调音量（和红果 `hgWheelVolume` 的 Alt 习惯一致）。入口在 `pluginStage` 的画面输入。全屏时保持原样，滚轮仍调音量。
+- 鼠标侧键（后退）本来就走 `a.escape` → `pluginEscape` → `pluginPopFor`（#33）。这次在测试里给图文笔记和视频笔记都按了一下，确认能回到列表。
+- 测试：`TestWaterfallVideoNoteWheelAndMouseBack`（滚轮切到下一篇且音量不变、Alt+滚轮改音量、侧键返回；去掉修复时卡在「滚轮切下一篇」，音量被调到 0%）、`TestWaterfallNoteStepsThroughItsList` 加了侧键。开发版窗口在台前调度条里，点击发不进去，没在真窗口上滚过，也没按过实体侧键。
+
+## MyXHS 表情显示成图片、评论图片点开看大图（2026-12-17）
+
+- 表情：插件新钩子 `emojis()`（契约 `plugin.Emojier`），读网页同款 `GET /api/im/redmoji/detail`，取 `data.emoji.tabs[].collection[].emoji[]` 的 `image_name → image`。访客也能拿到，实测 166 个，名字形如 `[微笑R]`；结果在 kv 里缓存一天。桌面端打开笔记时请求一次，存在 `p.wf.emojis`（失败的话下一篇再请求）。笔记正文、评论和回复都用 `pluginNoteText` 排版：表情名换成 1.25 倍字高的内嵌图（复用 B 站评论的 `emojiPics` / `DrawObjects`），话题照旧是蓝色。不在表里的方括号保持原样。开发版实测评论里的表情能显示成图片。
+- 评论图片：`pluginNoteCommentPics`，一张时 140 见方，多张时 96 见方，点击用 App 现有的图片查看器（`openPicViewer`，能缩放、复制、保存）打开大图。
+- 测试：`TestXHSNoteSocialAndInteract`（表情表的解析，第二次请求走缓存，只请求一次接口）、`TestWaterfallNotePageAndInteract`（表情已加载，点评论图片打开查看器）。
+
+## MyXHS 视频笔记黑屏、翻帖子更顺手（2026-12-17）
+
+- **视频黑屏**：原生播放器把画面画在窗口底层，舞台上面那一块必须是透明的（`nativeSurface.background` 留出的洞）。笔记卡片原来铺了 `pal.raised` 底色，左侧又铺了黑底，把画面盖住了，只剩进度在走。现在卡片本身不画底色，只给右侧面板和图文笔记的左侧画底色（`pluginNoteLayout`）。开发版实测视频能出画面（H264 720p）。
+- **翻帖子**：笔记左上角有 ✕，点卡片外面也会返回，Esc 原来就能返回。右上角有 ︿/﹀，↑/↓ 键也行，在打开这篇时所在的列表里切到上一篇或下一篇，后来翻页加载的也算在内（`pluginWaterfall.seq`，`pluginNoteStep` 会替换当前页，所以返回还是回到列表）。在图文笔记上滚滚轮也能切换：滚一格，或者触控板划过 80 点就切一篇，惯性滚动不算，切完 450ms 内不再切（`pluginNoteWheel`）。视频上的滚轮还是调音量，和其他播放器一样。
+- 测试：`TestWaterfallNoteStepsThroughItsList`（↓、上一篇、✕）。
+
+## MyXHS 侧栏换回悬浮栏、回复直接显示、海外图片 404（2026-12-17）
+
+- 侧栏：按主人的意见换回和其他模式一样的悬浮栏（`pluginDock` 列出插件频道），删掉了常驻宽侧栏 `pluginWaterfallSidebar`。页面左边距回到 `a.pageLeft()`。
+- 评论：和网页一样，一级评论下面直接列出接口带回来的前几条回复（`sub_comments`），还有更多时才在下面靠左显示「展开 N 条回复」。契约新增 `CommentItem.Replies / ReplyCursor / ReplyHasMore`；桌面端在 `pluginNoteReplies` 里用它们作为回复列表的起点，继续展开时从 `ReplyCursor` 接着翻。评论里的回复图标改成描边，不再是黑色实心。
+- 图片打不开：根子在 `imageTraceToken`。存在海外节点的图，路径里多一段区域（`oss-sg/notes_pre_post/…`），重建 `ci.xiaohongshu.com` 链接时把这一段丢了，结果 404。现在保留区域段；实测补上区域段返回 200 image/jpeg（`TestXHSNoteSocialAndInteract` 断言了重建结果）。
+
+## MyWXRead 生僻字图片排在句子里，不再当插图（2026-12-17）
+
+- 用户报《平凡的世界》第一章出现半页大的「塄」。原文是 `山乡圪<img class="s-pic" … data-w="175px" data-ratio="1.143"/>，谁没在…`：书里没有字形的生僻字用图代替，网页按字号排在行内。上次的插图解析把文字段里的图也拎成了单独的插图段（宽 175px 过了 60px 的小图门槛），句子里反而少了这个字。
+- 插件（`chapter.ts` `xhtmlContent`）：文字段里的图原地留 U+FFFC，`images` 记 `inline: true`；脚注角标（note 类、相对路径）连占位符一起去掉；只有图没有字的段落照旧当插图。进度定位的探针取占位符前面的字。
+- 桌面（`prepareChapter`）把 U+FFFC 换成同为 3 字节的全角空格并记下位置 `rd.inlineAt`；`fqReaderInlinePictures` 用 `ShapeText` + `CaretAt(…, TextDownstream)` 求出那个空格的位置，把图按一个字宽、按比例的高度（最多 1.3 个字高）叠上去。单页用段落外包盒子上一帧的宽度排版，双页用 `layout.textW` 并只画落在本页切片里的。核心层给 TV/手机的正文去掉占位符（它们不画图）。
+- 验证：`TestWeReadWireDecryptsEncryptedFragments`（s-pic 留在句子里且标 inline）、`TestWeReadCryptoGoldens`（脚注角标仍去掉）、`TestReaderPluginInlineGlyph`（单页/双页：句子显示一个字宽空位、不产生插图段、段高是一行）。真实账号离屏渲染该章：大图消失，「圪塄」在句中；用真实「塄」字图片渲染确认大小与正文一致。开发数据里 11 本书的微信读书章节缓存移到临时目录（旧格式）。
+- 市场版 0.2.0 不跟进这次改动：v0.3.21 不认识 U+FFFC，会把它显示成方框。
+- **会话续期修好（见下一节）**。
+
+## MyWXRead 登录 1.5 小时后掉线：续期参数照网页版（2026-12-17）
+
+- 现象：`wr_skey` 过期后插件续期失败，`/web/login/renewal` 回 `-2013 鉴权失败` 并下发清空 `wr_vid/wr_skey/wr_rt/wr_pf` 的 Set-Cookie，宿主照存，等于登出。
+- 根因（读网页阅读器 `app.js` 的续期代码 + 真实账号实测）：`ql` 应是 `wr_ql` Cookie 是否为 `"1"`，插件写死 `true`（该账号 `wr_ql=0`）；网页版把 `-12013「继续购买需跳转到微信重新登录」`在非购买页当作续上了，这个回包同时带新的 `wr_vid/wr_skey/wr_pf/wr_rt`，插件把它当失败。另外网页对 `-2010` 也续期。扫码流程本身没问题：新版网页（nuxt）扫码后同样只写 `wr_vid/wr_skey`，不调 `weblogin`（之前的猜测不对）。
+- 修复：`renewSession`（`weread/api.ts`）按 `wr_ql` 发 `ql`，`succ === 1` 或 `-12013` 都算续上；接口与正文碎片遇 `-2012/-2010` 都续期重试一次。
+- 验证：`TestWeReadResumeAndProgressUpload` 的续期桩照真实服务端行为（`ql` 不对回 -2013 并清 Cookie，对了回 -12013 带新 Cookie）；把 `ql` 改回写死 `true` 时该测试失败。真实账号：开发数据里已过期会话的副本经插件读《平凡的世界》第一章，自动续期（`wr_skey` 换新、`wr_rt` 不变）并读到正文。
+
+## MyXHS 照网页版：5 列、宽侧栏、大搜索框、笔记详情页，点赞/收藏/关注（2026-12-17）
+
+- 瀑布流：最小列宽 250，最多 5 列（`plugin_waterfall.go`），窗口铺满时和网页一样是 5 列。
+- 侧栏：waterfall 插件不再用浮动的 dock，改成常驻的 200 宽侧栏（`pluginWaterfallSidebar`，入口 `pluginView`），有 发现 / 视频 / 我 / 历史，未登录时底部是红色「登录」。页面左边距统一走 `pluginContentLeft`。
+- 搜索框：44 高的长条圆角，最宽 600，在笔记区上方居中（`pluginWaterfallSearchField`，`pluginTopBar`）。
+- 笔记详情（`plugin_note.go`）：图文（`pluginGalleryView`）和视频（`pluginPlayerView`，非全屏时）都走 `pluginNoteLayout`。左边是图片或视频；右边依次是作者头像、昵称和「关注」，标题，正文（`#xx[话题]#` 显示成蓝色 #xx），日期和地点，「共 N 条评论」，评论按网页样式排（头像 36、♡ 数、💬 回复数、回复缩进、「展开 N 条回复」）；底部是「说点什么…」（点开是输入框加发送和取消）和 ♡ ☆ 💬 计数。
+- 契约：`WorkDetail.Social`（`NoteSocial`：作者、时间、地点、话题、各项计数、自己是否点赞/收藏/关注），`clone.go` 已覆盖。新能力 `interact`、钩子 `interact(workID, action, on)` 对应 `plugin.Interactor`。xhs 用的接口是 `note/like|dislike {note_oid}`、`note/collect {note_id}`、`note/uncollect {note_ids}`、`user/follow|unfollow {target_user_id}`，写法照开源 xhs 客户端，**还没在真账号上按过**。界面先变，失败就退回并显示错误；未登录点击会打开扫码登录。
+- 测试：`TestXHSNoteSocialAndInteract`（详情的 social 字段、未登录不能点赞、六个接口的路径和参数）、`TestWaterfallNotePageAndInteract`（详情页内容、话题不显示原始标记、未登录点赞打开登录、登录后关注 / 赞 / 收藏，计数 +1）。
+- 开发版实测（已登录）：5 列、图文详情布局正常。（宽侧栏后来换回悬浮栏；图片打不开的原因见上一条。）
+- 还没做：侧栏的 通知 / 消息 / 直播，需要先在网页上登录后抓接口。
+
 ## MyWXRead 阅读进度与网页/App 双向同步（2026-12-17）
 
 - **打开书谁新用谁**：插件 `readChapter("")` 带回云端记录的时间（`/web/book/getProgress` 的 `updateTime` → 契约 `ChapterContent.ProgressAt`）。`pluginRecordNewer`（`internal/app/plugin_reader.go`）比较它和本机记录（`fq.LocalReadTime`）：云端晚 1 分钟以上就从云端位置打开，同一章也一样（原来同一章一律用本机位置，手机上往后读的部分接不上）；1 分钟的余量是本 App 自己的上报，它比本机保存晚几秒到。云端胜出时显式传段落号（原来传 -1 会回到本机那章的旧位置）。

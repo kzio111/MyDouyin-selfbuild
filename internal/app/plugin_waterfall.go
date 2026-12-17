@@ -19,9 +19,21 @@ import (
 // likes. A channel's notes come from BrowseCatalog with Kind set to the
 // channel's id and the tab as that filter's value.
 
+// A waterfall keeps more pictures than the other modes' default (keepPictures,
+// pictureBudget, 48 and 12 MiB): a screen of it is some 20 covers of about
+// 480x640, 1.2 MB each, and as many avatars, and an open note adds its
+// picture at up to 1600 (some 8 MB), its comments' avatars and emojis. Under
+// the default a note's page sent the covers away, to load again one after
+// another on the way back, as MyBili's watch page did (#349).
 const (
-	pluginWaterfallMinW   = 220
-	pluginWaterfallGap    = 16
+	pluginWaterfallPictureKeep   = 240
+	pluginWaterfallPictureBudget = 64 << 20
+)
+
+const (
+	pluginWaterfallMinW   = 250 // 5 columns at a full-width window, as the site has
+	pluginWaterfallMaxCol = 5
+	pluginWaterfallGap    = 20
 	pluginWaterfallFooter = 64 // title and author line under a cover, for balancing the columns
 )
 
@@ -35,6 +47,15 @@ type pluginWaterfall struct {
 	lists       map[string]*pluginCardList
 	scroll      ui.ScrollState
 	scrollOwner string
+	notes       map[string]*pluginNoteState // by work id (plugin_note.go)
+	// seq is the list a note was opened from, which ↑/↓ and the wheel
+	// step through (plugin_note.go); its pages loaded later count too.
+	seq *pluginCardList
+	// emojis are the plugin's emoji pictures by name (plugin_note.go).
+	emojis      map[string]string
+	emojisAsked bool
+	wheelAcc    float32
+	wheelAt     time.Time
 }
 
 func pluginIsWaterfall(p *pluginApp) bool {
@@ -180,13 +201,28 @@ func (a *app) pluginWaterfallLoad(p *pluginApp, ch plugin.ChannelSpec, more bool
 }
 
 // pluginWaterfallSelect shows a channel, from the sidebar.
+// Pressed again on the channel showing, it is refreshed, as the other modes'
+// docks are.
 func (a *app) pluginWaterfallSelect(p *pluginApp, id string) {
+	if len(p.stack) == 0 && p.root == pluginRootWaterfall {
+		if cur, ok := p.waterfallChannel(); ok && cur.ID == id {
+			a.pluginWaterfallRefresh(p, cur)
+			return
+		}
+	}
 	for len(p.stack) > 0 {
 		a.pluginPopFor(p)
 	}
 	p.root = pluginRootWaterfall
 	p.wf.chanID = id
 	a.pluginEnsureLoadedFor(p)
+}
+
+// pluginWaterfallRefresh loads the channel's tab showing afresh from its
+// first page, a new batch on a feed like 推荐, back at the top.
+func (a *app) pluginWaterfallRefresh(p *pluginApp, ch plugin.ChannelSpec) {
+	p.wf.scrollOwner = "" // the view starts its scroll over
+	a.pluginWaterfallLoad(p, ch, false)
 }
 
 // pluginWaterfallDockIcon picks a sidebar icon for a channel by its id.
@@ -207,8 +243,8 @@ func (a *app) pluginWaterfallView(c *ui.Context, p *pluginApp) {
 	if !ok {
 		return
 	}
-	inset, cols, cardW := a.pluginPosterLayout(c)
-	innerW := cardW*float32(cols) + pluginPosterGap*float32(cols-1)
+	inset, innerW := a.pluginWaterfallInner(c, p)
+	a.pluginEnsureEmojis(p) // for the titles
 	prefix := "pl-" + p.id + "-wf"
 	l := p.waterfallList(ch)
 	_, tabs := waterfallTabs(ch)
@@ -234,7 +270,10 @@ func (a *app) pluginWaterfallView(c *ui.Context, p *pluginApp) {
 						rawText(c, label).FontSize(15).FontWeight(onOff(on, 600, 400)).
 							TextColor(onOff(on, pal.strong, pal.muted)).SingleLine()
 					})
-					if b.Clicked() && !on {
+					switch {
+					case b.Clicked() && on: // the tab showing, pressed again: refreshed
+						a.pluginWaterfallRefresh(p, ch)
+					case b.Clicked():
 						if p.wf.tab == nil {
 							p.wf.tab = map[string]string{}
 						}
@@ -259,7 +298,7 @@ func (a *app) pluginWaterfallView(c *ui.Context, p *pluginApp) {
 			}
 			return
 		}
-		a.pluginWaterfall(c, p, prefix+"-grid:"+owner, l.items, innerW)
+		a.pluginWaterfall(c, p, prefix+"-grid:"+owner, l, innerW)
 		a.pluginWaterfallFoot(c, p, prefix+":"+owner, l, func() { a.pluginWaterfallLoad(p, ch, true) })
 	})
 }
@@ -300,9 +339,10 @@ func pluginWaterfallAspect(card plugin.CatalogCard) float32 {
 
 // pluginWaterfall lays cards out in columns, each card going to the column
 // that is shortest so far, so the columns end about level.
-func (a *app) pluginWaterfall(c *ui.Context, p *pluginApp, key string, cards []plugin.CatalogCard, innerW float32) {
+func (a *app) pluginWaterfall(c *ui.Context, p *pluginApp, key string, l *pluginCardList, innerW float32) {
+	cards := l.items
 	gap := float32(pluginWaterfallGap)
-	cols := max(2, min(6, int((innerW+gap)/(pluginWaterfallMinW+gap))))
+	cols := max(2, min(pluginWaterfallMaxCol, int((innerW+gap)/(pluginWaterfallMinW+gap))))
 	colW := (innerW - gap*float32(cols-1)) / float32(cols)
 	columns := make([][]int, cols)
 	heights := make([]float32, cols)
@@ -320,7 +360,7 @@ func (a *app) pluginWaterfall(c *ui.Context, p *pluginApp, key string, cards []p
 		for j, idx := range columns {
 			ui.Column(c.Key(fmt.Sprintf("%s:col:%d", key, j))).Width(colW).Gap(gap + 4).Children(func() {
 				for _, i := range idx {
-					a.pluginNoteCard(c, p, fmt.Sprintf("%s:%d:%s", key, i, cards[i].ID), cards[i], colW)
+					a.pluginNoteCard(c, p, fmt.Sprintf("%s:%d:%s", key, i, cards[i].ID), cards[i], colW, l)
 				}
 			})
 		}
@@ -329,7 +369,7 @@ func (a *app) pluginWaterfall(c *ui.Context, p *pluginApp, key string, cards []p
 
 // pluginNoteCard is one note in the waterfall: its cover (▶ on a video), a
 // title of up to two lines, the author's avatar and name, and the likes.
-func (a *app) pluginNoteCard(c *ui.Context, p *pluginApp, key string, card plugin.CatalogCard, w float32) {
+func (a *app) pluginNoteCard(c *ui.Context, p *pluginApp, key string, card plugin.CatalogCard, w float32, from *pluginCardList) {
 	title := pluginFirstNonEmpty(card.Title, card.ID)
 	btn := ui.ButtonBase(c.Key(key)).Column().Width(w).Gap(8).AlignItems(ui.Stretch).FocusRing(false).Label(rawStr(title))
 	a.coverMenu(btn, p.img, card.PosterURL, p.id, title, card.ID)
@@ -351,26 +391,68 @@ func (a *app) pluginNoteCard(c *ui.Context, p *pluginApp, key string, card plugi
 				})
 			}
 		})
-		rawText(c, title).FontSize(14).FontWeight(500).LineHeight(1.4).MaxLines(2).Padding(0, 4).
+		a.pluginNoteText(c, p, key+":title", title, noteText{size: 14, weight: 500}).LineHeight(1.4).MaxLines(2).Padding(0, 4).
 			TextColor(onOff(hovered, pal.accent, pal.strong))
+		author := ""
+		if len(card.Actors) > 0 {
+			author = strings.TrimSpace(card.Actors[0])
+		}
 		ui.Row(c).Gap(6).AlignItems(ui.Center).Padding(0, 4).Children(func() {
-			ui.Box(c).Size(20, 20).Radius(10).Clip().Background(pal.well).Children(func() {
-				if p.img != nil && card.AvatarURL != "" {
-					if bmp := p.img.getSized(card.AvatarURL, 64); bmp != nil {
-						ui.Image(c, bmp).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Cover)
-					}
-				}
+			// The author opens their page, as on the site; the rest of the card the note.
+			a.pluginPersonButton(c, p, key+":who", plugin.NoteUser{ID: card.AuthorID, Name: author, Token: card.AuthorToken}, func(over bool) {
+				a.pluginNoteCardAuthor(c, p, card, author, over)
 			})
-			author := ""
-			if len(card.Actors) > 0 {
-				author = strings.TrimSpace(card.Actors[0])
-			}
-			rawText(c, author).FontSize(12.5).TextColor(pal.muted).SingleLine().Grow(1).Shrink(1).MinWidth(0)
+			ui.Box(c).Grow(1)
 			ui.Icon(c, iconHeart).Size(14, 14).TextColor(pal.muted)
 			rawText(c, fqFormatCompactCount(int64(card.HeatValue))).FontSize(12.5).TextColor(pal.muted).SingleLine()
 		})
 	})
 	if btn.Clicked() {
+		p.wf.seq = from
 		a.pluginOpenCardFor(p, card)
 	}
+}
+
+// pluginNoteCardAuthor is a card's author: their avatar and name.
+func (a *app) pluginNoteCardAuthor(c *ui.Context, p *pluginApp, card plugin.CatalogCard, author string, hovered bool) {
+	ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(1).MinWidth(0).Children(func() {
+		ui.Box(c).Size(20, 20).Radius(10).Clip().Background(pal.well).Children(func() {
+			if p.img != nil && card.AvatarURL != "" {
+				// the key and size pluginAvatar loads it at, for one copy across the note's page
+				if bmp := p.img.getKeyed("@cmav:"+card.AvatarURL, card.AvatarURL, 96); bmp != nil {
+					ui.Image(c, bmp).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Cover)
+				}
+			}
+		})
+		rawText(c, author).FontSize(12.5).TextColor(onOff(hovered, pal.text, pal.muted)).SingleLine().Shrink(1).MinWidth(0)
+	})
+}
+
+// pluginWaterfallInner is the width a waterfall's columns share, and the
+// side margin around them.
+func (a *app) pluginWaterfallInner(c *ui.Context, p *pluginApp) (inset, inner float32) {
+	w, _ := a.roomSize(c)
+	inset = 24
+	return inset, max(360, w-a.pageLeft()-2*inset-barGutter)
+}
+
+// pluginWaterfallSearchField centers the site's wider search pill over the
+// notes, between the top bar's left and right groups.
+func (a *app) pluginWaterfallSearchField(c *ui.Context, p *pluginApp) (left, width float32) {
+	w, _ := a.roomSize(c)
+	l, r := a.topLeftEnd, a.topRightX
+	if l <= 0 {
+		l = brandBarLeft() + 150
+	}
+	if r <= 0 {
+		r = w - 330
+	}
+	l, r = l+topGap, r-topGap
+	mid := (w + a.pageLeft()) / 2
+	width = min(600, 2*min(mid-l, r-mid))
+	if width >= 260 {
+		return mid - width/2, width
+	}
+	width = max(0, min(600, r-l))
+	return r - width, width
 }

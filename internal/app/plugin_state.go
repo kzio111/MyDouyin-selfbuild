@@ -541,11 +541,32 @@ type pluginPage struct {
 	search  *pluginCardList
 	player  *pluginPlayer
 	gallery *pluginGallery
+	user    *pluginUserPage // someone's page (plugin_people.go), its notes the search list
 
 	// A reader page hosts MyFanqie's reader (plugin_reader.go).
 	readerOpening bool   // waiting for the book's resume position
 	readerErr     string // why opening failed
 	readerBook    string // the book to reopen, set while the mode is away
+}
+
+type pluginHomePreload struct {
+	lastY   float32
+	seen    map[string]bool
+	stalled bool
+}
+
+// Keep the plugin's initial shelves intact. Further pages may continue a
+// shelf, or repeat its works under new section IDs and signed URLs.
+func (h *pluginHomePreload) cards(cards []plugin.CatalogCard, more bool) []plugin.CatalogCard {
+	return slices.DeleteFunc(cards, func(card plugin.CatalogCard) bool {
+		id := pluginFirstNonEmpty(card.WorkID, card.ID)
+		if id == "" {
+			return false
+		}
+		seen := h.seen[id]
+		h.seen[id] = true
+		return more && seen
+	})
 }
 
 type pluginApp struct {
@@ -563,18 +584,20 @@ type pluginApp struct {
 
 	wf pluginWaterfall
 
-	homeSections []plugin.FeedSection
-	homeSeenSec  map[string]bool
-	homeBatch    map[string]int  // a "batch" section's first card shown (换一批)
-	homeExpand   map[string]bool // a "tiles" section shows all its cards
-	homeCursor   string
-	homeHasMore  bool
-	homeLoaded   bool
-	homeLoading  bool
-	homeErr      string
-	homeGen      int
-	homeScroll   ui.ScrollState
-	homeAuto     autoPager
+	homeSections  []plugin.FeedSection
+	homeSecIndex  map[string]int
+	homeBatch     map[string]int  // a "batch" section's first card shown (换一批)
+	homeExpand    map[string]bool // a "tiles" section shows all its cards
+	readingFilled bool            // pluginFillReading ran this session
+	homeCursor    string
+	homeHasMore   bool
+	homeLoaded    bool
+	homeLoading   bool
+	homeErr       string
+	homeGen       int
+	homeScroll    ui.ScrollState
+	homeAuto      autoPager
+	homePreload   pluginHomePreload
 
 	catFilters map[string]string
 	catalog    *pluginCardList
@@ -638,7 +661,7 @@ func newPluginApp(id string, manifest plugin.Manifest, inst plugin.Instance, his
 		inst:         inst,
 		hist:         hist,
 		proxyURL:     strings.TrimSpace(proxyURL),
-		homeSeenSec:  map[string]bool{},
+		homeSecIndex: map[string]int{},
 		catFilters:   map[string]string{},
 		catalog:      newPluginCardList(),
 		shortSeen:    map[string]bool{},
@@ -862,6 +885,9 @@ func (p *pluginApp) initImages(a *app) {
 		im.cacheDir = filepath.Join(a.cacheDir, "plugin-covers", p.id)
 	}
 	im.releasePixels = a.win != nil
+	if pluginIsWaterfall(p) {
+		im.keep, im.budget = pluginWaterfallPictureKeep, pluginWaterfallPictureBudget
+	}
 	p.img = im
 }
 
@@ -1153,11 +1179,13 @@ func (a *app) pluginLoadHomeFor(p *pluginApp, more bool) {
 	} else {
 		p.homeGen++
 		p.homeSections = nil
-		p.homeSeenSec = map[string]bool{}
+		p.homeSecIndex = map[string]int{}
 		p.homeCursor = ""
 		p.homeHasMore = false
 		p.homeLoaded = false
 		p.homeScroll = ui.ScrollState{}
+		p.homeAuto = autoPager{}
+		p.homePreload = pluginHomePreload{}
 	}
 	p.homeLoading = true
 	p.homeErr = ""
@@ -1178,24 +1206,44 @@ func (a *app) pluginLoadHomeFor(p *pluginApp, more bool) {
 			}
 			p.homeLoaded = true
 			p.homeErr = ""
-			if p.homeSeenSec == nil {
-				p.homeSeenSec = map[string]bool{}
+			if p.homeSecIndex == nil {
+				p.homeSecIndex = map[string]int{}
 			}
+			if p.manifest.HomePreload && p.homePreload.seen == nil {
+				p.homePreload.seen = make(map[string]bool)
+				// A plugin update can opt in while earlier pages are still visible.
+				for _, sec := range p.homeSections {
+					p.homePreload.cards(sec.Cards, false)
+				}
+			}
+			before := len(p.homePreload.seen)
 			for _, sec := range feed.Sections {
+				key := strings.TrimSpace(sec.ID)
+				idx, exists := p.homeSecIndex[key]
+				if exists && (!more || !p.manifest.HomePreload) {
+					continue
+				}
+				if p.manifest.HomePreload {
+					sec.Cards = p.homePreload.cards(sec.Cards, more)
+				}
 				if len(sec.Cards) == 0 {
 					continue
 				}
-				key := strings.TrimSpace(sec.ID)
+				if exists {
+					dst := &p.homeSections[idx]
+					dst.Cards = append(dst.Cards, sec.Cards...)
+					continue
+				}
 				if key != "" {
-					if p.homeSeenSec[key] {
-						continue
-					}
-					p.homeSeenSec[key] = true
+					p.homeSecIndex[key] = len(p.homeSections)
 				}
 				p.homeSections = append(p.homeSections, sec)
 			}
 			p.homeCursor = strings.TrimSpace(feed.NextCursor)
 			p.homeHasMore = feed.HasMore && p.homeCursor != ""
+			p.homePreload.stalled = p.manifest.HomePreload && more &&
+				(p.homeCursor == cursor || len(p.homePreload.seen) == before)
+			a.pluginFillReading(p)
 		})
 	}()
 }
@@ -1385,7 +1433,9 @@ func (a *app) pluginSearchFor(p *pluginApp, raw string) {
 	if top := p.top(); top != nil && (top.kind == pluginPagePlayer || top.kind == pluginPageGallery || top.kind == pluginPageReader) {
 		a.pluginPopFor(p)
 	}
-	if top := p.top(); top != nil && top.kind == pluginPageSearch {
+	// A full list (category, ranking, shelf) is a search page too, but its
+	// list wins over a query: a search typed there gets a page of its own.
+	if top := p.top(); top != nil && top.kind == pluginPageSearch && top.list == "" {
 		top.query = q
 		top.title = q
 		if top.search == nil {

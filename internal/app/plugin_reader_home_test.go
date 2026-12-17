@@ -1,6 +1,7 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"net/http"
@@ -28,6 +29,9 @@ type fakeShelfPlugin struct {
 func (f *fakeShelfPlugin) BrowseCatalog(_ context.Context, q plugin.BrowseQuery) (plugin.BrowsePage, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if q.Query != "" && q.Filters["list"] == "" {
+		return plugin.BrowsePage{Cards: []plugin.CatalogCard{{ID: "71", Title: "搜到的书 " + q.Query}}, Page: 1}, nil
+	}
 	f.lists = append(f.lists, q.Filters["list"])
 	return plugin.BrowsePage{Cards: []plugin.CatalogCard{{ID: "70", Title: "书单里的书 " + q.Filters["list"]}}, Page: 1}, nil
 }
@@ -166,6 +170,12 @@ func TestReaderPluginHomeAndQRSignIn(t *testing.T) {
 		t.Fatal(err)
 	}
 	env.wait(t, "category list", func() bool { return env.tt.HasText("书单里的书 cat:3") })
+
+	// A search typed on a category's page searches, and Back returns to the category.
+	env.a.pluginSearchFor(p, "人间草木")
+	env.wait(t, "search results", func() bool { return env.tt.HasText("搜到的书 人间草木") })
+	env.a.pluginEscape()
+	env.wait(t, "category list again", func() bool { return env.tt.HasText("书单里的书 cat:3") })
 }
 
 // A plugin's Cookie import takes DevTools "Copy as cURL" as well as a header.
@@ -186,10 +196,16 @@ func TestPluginCookieFromInput(t *testing.T) {
 // (on another device) in chapter 2 at paragraph 40.
 type fakeBookPlugin struct {
 	fakeShelfPlugin
-	saved   []plugin.ChapterProgress
-	locked  bool      // every chapter a short preview behind a paywall
-	picture bool      // chapter 2 opens with a tall picture, then one line of text
-	readAt  time.Time // when the record (chapter 2, paragraph 40) was written; zero for no time
+	saved    []plugin.ChapterProgress
+	locked   bool      // every chapter a short preview behind a paywall
+	picture  bool      // chapter 2 opens with a tall picture, then one line of text
+	readAt   time.Time // when the record (chapter 2, paragraph 40) was written; zero for no time
+	glyph    bool      // chapter 2 is a sentence with a rare character set as a picture
+	glyphURL string
+}
+
+func (f *fakeBookPlugin) Detail(_ context.Context, id string) (plugin.WorkDetail, error) {
+	return plugin.WorkDetail{Card: plugin.CatalogCard{ID: id, Title: "书名 " + id, Actors: []string{"作者 " + id}, PosterURL: "https://img.example/" + id + ".jpg"}}, nil
 }
 
 func (f *fakeBookPlugin) AllEpisodes(context.Context, string) ([]plugin.EpisodeItem, error) {
@@ -216,6 +232,10 @@ func (f *fakeBookPlugin) ReadChapter(_ context.Context, bookID, itemID string) (
 		}
 		if !f.readAt.IsZero() && itemID == "c2" {
 			ch.ProgressAt = f.readAt.UnixMilli()
+		}
+		if f.glyph {
+			ch.Paragraphs, ch.Paragraph = []string{"来自山乡圪\uFFFC，谁没在野山野地里吃过饭呢？", "下一段。"}, 0
+			ch.Images = []plugin.ChapterImage{{Index: 0, URL: cmp.Or(f.glyphURL, "https://img.example/leng.png"), Ratio: 1.143, Inline: true}}
 		}
 		if f.picture {
 			ch.Paragraphs, ch.Paragraph = []string{"", "图后的文字"}, 0
@@ -456,6 +476,71 @@ func TestReaderPluginReadingSection(t *testing.T) {
 	}
 	if want := []string{"手机读的|已读 10%", "这里读的|读到 第三章", "两边都读|已读 40%"}; !slices.Equal(got, want) {
 		t.Fatalf("继续阅读 = %q, want %q", got, want)
+	}
+}
+
+// 继续阅读 shows every book read here, each named and with its cover:
+// books read before the app kept that list (only MyFanqie's store has
+// them), records written without a cover, and a book opened from a card
+// without one.
+func TestReaderPluginReadingTilesComplete(t *testing.T) {
+	t.Parallel()
+	env, p := newBookPluginEnv(t, &fakeBookPlugin{})
+	if _, err := env.a.ensureFQ().svc.SetProgress(fq.ShelfItem{SourceID: "plugin-weread", BookID: "old", LastItemID: "c1", LastTitle: "第一章"}); err != nil {
+		t.Fatal(err)
+	}
+	p.hist.Put(plugin.HistoryEntry{VariantID: "bare", Title: "没封面的书", EpisodeTitle: "第二章"})
+	p.readingFilled = false // the next session
+	env.a.pluginLoadHomeFor(p, false)
+	complete := func(id string) bool {
+		e, ok := p.hist.Get(id)
+		return ok && e.Title != "" && e.PosterURL == "https://img.example/"+id+".jpg"
+	}
+	env.wait(t, "records completed", func() bool { return complete("old") && complete("bare") })
+	env.tt.Frame()
+	for _, text := range []string{"书名 old", "作者 old · 读到 第一章", "没封面的书"} {
+		if !env.tt.HasText(text) {
+			t.Fatalf("继续阅读 misses %q: %q", text, env.tt.Texts())
+		}
+	}
+
+	env.a.pluginOpenCardFor(p, plugin.CatalogCard{ID: "plain"})
+	env.wait(t, "the book in the reader", func() bool { return env.a.fqHosted() && env.a.fq.reader.chapter != nil })
+	env.a.pluginEscape()
+	env.wait(t, "home", func() bool { return p.top() == nil })
+	if !complete("plain") {
+		e, _ := p.hist.Get("plain")
+		t.Fatalf("record of a book opened without a cover: %+v", e)
+	}
+}
+
+// A rare character the book sets as a picture stays in its sentence, a
+// character wide, in the single page and the two-page spread; it is not a
+// picture paragraph of its own.
+func TestReaderPluginInlineGlyph(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{fqPageModePaged, fqPageModeDouble} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			env, p := newBookPluginEnv(t, &fakeBookPlugin{glyph: true})
+			env.tt.SetSize(1400, 900)
+			env.a.fqPageMode = mode
+			env.a.pluginOpenCardFor(p, plugin.CatalogCard{ID: "b1", Title: "一本书"})
+			env.wait(t, "the chapter", func() bool { return env.a.fqHosted() && env.tt.HasText("下一段。") })
+			env.tt.Frame()
+			rd := &env.a.fq.reader
+			if !env.tt.HasText("来自山乡圪\u3000，谁没在野山野地里吃过饭呢？") {
+				t.Fatalf("sentence not shown with the character's place: %q", env.tt.Texts())
+			}
+			if len(rd.chapter.Images) != 0 || len(rd.inlineAt[0]) != 1 || rd.inlineAt[0][0] != len("来自山乡圪") {
+				t.Fatalf("pictures %v, inline at %v", rd.chapter.Images, rd.inlineAt)
+			}
+			if mode == fqPageModePaged {
+				if gap := rd.paraY[1] - rd.paraY[0]; gap > 120 {
+					t.Fatalf("the sentence is %.0f tall, a picture's height", gap)
+				}
+			}
+		})
 	}
 }
 

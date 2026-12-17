@@ -273,7 +273,7 @@ func TestWeReadWireDecryptsEncryptedFragments(t *testing.T) {
 		`<h1 class="thirdTitle">标题一</h1></body></html>`+
 		`<html><body><p>第一段正文内容。<img class="qqreader-footnote" alt="注" src="../Images/note.png"/></p>`+
 		`<div class="bodyPic"><img src="https://res.weread.qq.com/wrepub/p1" data-w="800px" data-ratio="0.5"/></div>`+
-		"<p>第二段正文内容。</p></body></html>")
+		`<p>来自山乡圪<img alt="" class="s-pic" src="https://res.weread.qq.com/wrepub/leng.png" data-w="175px" data-ratio="1.143"/>，第二段。</p></body></html>`)
 	ch, err := inst.ReadChapter(context.Background(), "b1", "7")
 	if err != nil {
 		t.Fatalf("readChapter: %v", err)
@@ -281,10 +281,14 @@ func TestWeReadWireDecryptsEncryptedFragments(t *testing.T) {
 	if ch.Locked {
 		t.Fatalf("chapter locked unexpectedly: %+v", ch)
 	}
-	if want := []string{"标题一", "第一段正文内容。", "", "第二段正文内容。"}; !slices.Equal(ch.Paragraphs, want) {
+	// A rare character the book sets as a picture stays in its sentence (U+FFFC), inline.
+	if want := []string{"标题一", "第一段正文内容。", "", "来自山乡圪\uFFFC，第二段。"}; !slices.Equal(ch.Paragraphs, want) {
 		t.Fatalf("paragraphs = %q, want %q", ch.Paragraphs, want)
 	}
-	if want := []ChapterImage{{Index: 2, URL: "https://res.weread.qq.com/wrepub/p1", Ratio: 0.5}}; !slices.Equal(ch.Images, want) {
+	if want := []ChapterImage{
+		{Index: 2, URL: "https://res.weread.qq.com/wrepub/p1", Ratio: 0.5},
+		{Index: 3, URL: "https://res.weread.qq.com/wrepub/leng.png", Ratio: 1.143, Inline: true},
+	}; !slices.Equal(ch.Images, want) {
 		t.Fatalf("images = %+v", ch.Images)
 	}
 }
@@ -586,9 +590,22 @@ func TestWeReadResumeAndProgressUpload(t *testing.T) {
 		case "/web/getConfig":
 			json.NewEncoder(w).Encode(map[string]any{"token": "tok", "timestamp": 1})
 		case "/web/login/renewal":
+			// As weread.qq.com answers: ql must be wr_ql == "1", or the session is
+			// cleared; renewed, it says -12013 (buying needs WeChat again) with new Cookies.
+			var body struct {
+				QL bool `json:"ql"`
+			}
+			json.NewDecoder(r.Body).Decode(&body)
+			if c, _ := r.Cookie("wr_ql"); body.QL != (c != nil && c.Value == "1") {
+				for _, name := range []string{"wr_vid", "wr_skey", "wr_rt"} {
+					http.SetCookie(w, &http.Cookie{Name: name, Value: "", Path: "/", MaxAge: -1})
+				}
+				json.NewEncoder(w).Encode(map[string]any{"errCode": -2013, "errMsg": "鉴权失败"})
+				return
+			}
 			renewed = true
 			http.SetCookie(w, &http.Cookie{Name: "wr_skey", Value: "fresh", Path: "/"})
-			json.NewEncoder(w).Encode(map[string]any{"succ": 1})
+			json.NewEncoder(w).Encode(map[string]any{"errCode": -12013, "errMsg": "微信登录授权已过期，继续购买需跳转到微信重新登录"})
 		case "/web/book/read":
 			if !strings.Contains(r.Header.Get("Cookie"), "wr_skey=fresh") {
 				json.NewEncoder(w).Encode(map[string]any{"errCode": -2012, "errMsg": "登录超时"})
@@ -604,7 +621,7 @@ func TestWeReadResumeAndProgressUpload(t *testing.T) {
 			w.Write([]byte("{}"))
 		}
 	}))
-	if err := inst.ImportCookie("wr_vid=1; wr_skey=stale; wr_rt=rt"); err != nil {
+	if err := inst.ImportCookie("wr_vid=1; wr_skey=stale; wr_rt=rt; wr_ql=0"); err != nil {
 		t.Fatal(err)
 	}
 	ctx := context.Background()

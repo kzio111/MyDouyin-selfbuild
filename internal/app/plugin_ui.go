@@ -330,6 +330,10 @@ func (a *app) pluginTopBar(c *ui.Context, p *pluginApp) {
 			Background(onOff(focused, pal.searchFocus, pal.searchTint)).
 			Border(1, onOff(focused, pal.focusBorder, pal.searchBorder)).
 			Shadow(0, 6, 18, -8, pal.searchShadow)
+		if pluginIsWaterfall(p) { // the site's long pill, over the notes
+			left, fieldW = a.pluginWaterfallSearchField(c, p)
+			field.Top((topBarHeight-44)/2).Left(left).Width(fieldW).Height(44).Radius(22).Padding(0, 6, 0, 20)
+		}
 		p.searchFieldEl = field
 		field.Children(func() {
 			searchLbl := "搜索 " + p.displayLabel()
@@ -690,7 +694,9 @@ func (a *app) pluginLoadMoreBtn(c *ui.Context, key string, auto *autoPager, rows
 			onMore()
 		}
 	})
-	auto.load(c, foot, rows, hasMore && !loading && err == "", onMore)
+	if auto != nil {
+		auto.load(c, foot, rows, hasMore && !loading && err == "", onMore)
+	}
 }
 
 func (a *app) pluginCardGrid(c *ui.Context, p *pluginApp, keyPrefix string, cards []plugin.CatalogCard, cols int, cardW float32) {
@@ -821,7 +827,9 @@ func (a *app) pluginHomeView(c *ui.Context, p *pluginApp) {
 			a.pluginContinueWatchingRail(c, p, entries[:min(cols, len(entries))], cardW)
 		}
 
-		a.pluginErrorBanner(c, prefix+":home", p.homeErr, func() { a.pluginLoadHomeFor(p, false) })
+		if !p.manifest.HomePreload {
+			a.pluginErrorBanner(c, prefix+":home", p.homeErr, func() { a.pluginLoadHomeFor(p, false) })
+		}
 
 		if (p.homeLoading || p.hasCap(plugin.CapWebLogin) && p.authLoading) && len(p.homeSections) == 0 {
 			loadMsg := onOff(isRadioPlugin(p), "正在加载推荐电台…", "正在加载推荐片单…")
@@ -833,7 +841,9 @@ func (a *app) pluginHomeView(c *ui.Context, p *pluginApp) {
 		}
 		if p.homeLoaded && len(p.homeSections) == 0 && p.homeErr == "" {
 			ui.Text(c, tl(onOff(reader, "书架还是空的，去搜索框找一本书", "暂无推荐内容"))).FontSize(13.5).TextColor(pal.muted).Padding(20, 0)
-			return
+			if !p.manifest.HomePreload || !p.homeHasMore {
+				return
+			}
 		}
 
 		secs := p.homeSections
@@ -870,7 +880,21 @@ func (a *app) pluginHomeView(c *ui.Context, p *pluginApp) {
 			}
 		}
 
-		a.pluginLoadMoreBtn(c, prefix+":home", &p.homeAuto, len(p.homeSections), p.homeLoading, p.homeHasMore, p.homeErr, func() { a.pluginLoadHomeFor(p, true) })
+		auto, rows := &p.homeAuto, len(p.homeSections)
+		if p.manifest.HomePreload {
+			// Keep errors below the loaded cards so a retry doesn't shift the viewport.
+			a.pluginErrorBanner(c, prefix+":home", p.homeErr, func() { a.pluginLoadHomeFor(p, p.homeHasMore) })
+			rows = len(p.homePreload.seen)
+			s := &p.homeScroll
+			down := s.Y > p.homePreload.lastY
+			p.homePreload.lastY = s.Y
+			if p.homePreload.stalled {
+				auto = nil // Only a manual request can resume a stalled feed.
+			} else if down && p.homeHasMore && !p.homeLoading && p.homeErr == "" && s.MaxY-s.Y <= s.Bounds(c).H {
+				a.pluginLoadHomeFor(p, true)
+			}
+		}
+		a.pluginLoadMoreBtn(c, prefix+":home", auto, rows, p.homeLoading, p.homeHasMore, p.homeErr, func() { a.pluginLoadHomeFor(p, true) })
 	})
 }
 
@@ -1216,6 +1240,10 @@ func (a *app) pluginSearchView(c *ui.Context, p *pluginApp, pg *pluginPage) {
 	if pg == nil || pg.search == nil {
 		return
 	}
+	if pg.user != nil {
+		a.pluginUserView(c, p, pg)
+		return
+	}
 	inset, cols, cardW := a.pluginPosterLayout(c)
 	l := pg.search
 	prefix := "pl-" + p.id
@@ -1278,7 +1306,7 @@ func (a *app) pluginSearchView(c *ui.Context, p *pluginApp, pg *pluginPage) {
 		}
 
 		if pluginIsWaterfall(p) {
-			a.pluginWaterfall(c, p, prefix+"-search-grid", l.items, cardW*float32(cols)+pluginPosterGap*float32(cols-1))
+			a.pluginWaterfall(c, p, prefix+"-search-grid", l, cardW*float32(cols)+pluginPosterGap*float32(cols-1))
 			a.pluginWaterfallFoot(c, p, prefix+":search", l, func() { a.pluginLoadSearchPage(p, pg, true) })
 			return
 		}
