@@ -276,7 +276,7 @@ type DislikeReason struct {
 // Video represents one Bilibili video card or archive metadata.
 type Video struct {
 	AID            int64
-	EPID           int64 // followed episode in the dynamic feed
+	EPID           int64 // PGC episode from a dynamic card or video detail redirect
 	BVID           string
 	CID            int64
 	Title          string
@@ -493,6 +493,7 @@ type CommentSegment struct {
 	Text string
 	URL  string
 	MID  int64
+	Size int // Bilibili emote meta.size: 1 = inline face, 2 = large sticker (0 = unspecified)
 }
 
 // CommentPicture is a picture attached to a comment.
@@ -696,6 +697,7 @@ const (
 	LiveEventDanmaku LiveEventKind = iota
 	LiveEventGift
 	LiveEventSuperChat
+	LiveEventSuperChatDelete
 	LiveEventInteract
 	LiveEventPopularity
 	LiveEventStatus
@@ -703,14 +705,20 @@ const (
 
 // LiveEvent is one decoded real-time event from the live danmaku WebSocket.
 type LiveEvent struct {
-	Kind       LiveEventKind
-	User       string
-	Text       string
-	GiftName   string
-	GiftNum    int
-	PriceCNY   float64
-	Color      uint32
-	Popularity uint32
+	Kind        LiveEventKind
+	ID          string
+	User        string
+	Text        string
+	GiftName    string
+	GiftNum     int
+	PriceCNY    float64
+	DurationSec int
+	StartAt     time.Time
+	ExpiresAt   time.Time
+	HeaderColor uint32
+	DeletedIDs  []string
+	Color       uint32
+	Popularity  uint32
 }
 
 type PGCIndexQuery struct {

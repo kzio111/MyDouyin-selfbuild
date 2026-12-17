@@ -1,0 +1,237 @@
+package plugin
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"io/fs"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+)
+
+// openXHSAt compiles the xhs bundle against a fake edith/so server.
+func openXHSAt(t *testing.T, h http.Handler) *scriptInstance {
+	t.Helper()
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+	sub, err := fs.Sub(builtinFS, "builtin/xhs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := readManifestFromFS(sub, true, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Network.BaseURL = srv.URL
+	cp, err := compilePluginFS(m, sub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst, err := newScriptInstance(m, RuntimeConfig{BaseURL: srv.URL}, nil, cp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = inst.Close() })
+	return inst
+}
+
+// The 频道 tab sends its category as filters.category and pages by number;
+// each page must request that category and continue from the previous
+// page's cursor_score instead of refreshing the recommend feed. Feed cards
+// carry display_title, not title.
+func TestXHSExploreChannelFollowsCategoryAndCursor(t *testing.T) {
+	type req struct{ Category, Cursor string }
+	var (
+		mu   sync.Mutex
+		seen []req
+	)
+	inst := openXHSAt(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path != "/api/sns/web/v1/homefeed" {
+			_, _ = w.Write([]byte(`{"code":0,"success":true,"data":{}}`))
+			return
+		}
+		var body struct {
+			Category string `json:"category"`
+			Cursor   string `json:"cursor_score"`
+		}
+		b, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(b, &body)
+		mu.Lock()
+		seen = append(seen, req{body.Category, body.Cursor})
+		n := len(seen)
+		mu.Unlock()
+		next := "c" + string(rune('0'+n))
+		_, _ = w.Write([]byte(`{"code":0,"success":true,"data":{"cursor_score":"` + next + `","has_more":true,"items":[
+			{"id":"66f000000000000000000001","xsec_token":"T=","note_card":{"type":"normal","display_title":"露营清单","user":{"nickname":"n"}}}]}}`))
+	}))
+	ctx := context.Background()
+	for page := 1; page <= 2; page++ {
+		pg, err := inst.BrowseCatalog(ctx, BrowseQuery{Kind: "explore", Page: page, Filters: map[string]string{"category": "food"}})
+		if err != nil {
+			t.Fatalf("page %d: %v", page, err)
+		}
+		if len(pg.Cards) != 1 || !pg.HasMore || pg.Cards[0].Title != "露营清单" {
+			t.Fatalf("page %d = %+v", page, pg)
+		}
+	}
+	want := []req{{"homefeed.food_v3", ""}, {"homefeed.food_v3", "c1"}}
+	if len(seen) != len(want) || seen[0] != want[0] || seen[1] != want[1] {
+		t.Fatalf("homefeed requests = %+v, want %+v", seen, want)
+	}
+}
+
+// qrPoll can land on a different pool worker than qrStart (any concurrent
+// hook call takes the idle one); the session must still be found.
+func TestXHSQRPollOnAnotherWorker(t *testing.T) {
+	inst := openXHSAt(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/sns/web/v1/login/qrcode/create":
+			_, _ = w.Write([]byte(`{"code":0,"success":true,"data":{"qr_id":"q1","code":"k1","url":"https://xhslink.com/q1"}}`))
+		case "/api/qrcode/userinfo":
+			_, _ = w.Write([]byte(`{"code":0,"success":true,"data":{"codeStatus":1}}`))
+		default:
+			_, _ = w.Write([]byte(`{"code":0,"success":true,"data":{}}`))
+		}
+	}))
+	ctx := context.Background()
+	start, err := inst.QRSessionStart(ctx)
+	if err != nil {
+		t.Fatalf("QRSessionStart: %v", err)
+	}
+	busy, err := inst.acquireWorker() // the worker qrStart ran on
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inst.releaseWorker(busy, false)
+	poll, err := inst.QRSessionPoll(ctx, start.SessionID)
+	if err != nil {
+		t.Fatalf("QRSessionPoll: %v", err)
+	}
+	if poll.Status != "scanned" {
+		t.Fatalf("poll on a second worker = %+v, want scanned", poll)
+	}
+}
+
+// MyXHS mirrors the web's sidebar: 发现 (its channel row as a filter) and 视频,
+// then 我 once signed in, whose 笔记/收藏/点赞 page through the profile
+// APIs by cursor. Cards keep their cover's shape and the author's avatar.
+func TestXHSChannelsAndMyNotes(t *testing.T) {
+	var (
+		mu   sync.Mutex
+		gets []string
+	)
+	inst := openXHSAt(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/sns/web/v2/user/me":
+			if strings.Contains(r.Header.Get("Cookie"), "web_session=visitor") {
+				_, _ = w.Write([]byte(`{"code":0,"success":true,"data":{"guest":true,"user_id":"g1"}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"code":0,"success":true,"data":{"user_id":"u42","nickname":"me"}}`))
+		case "/api/sns/web/v2/note/collect/page":
+			mu.Lock()
+			gets = append(gets, r.URL.Query().Get("user_id")+"@"+r.URL.Query().Get("cursor"))
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"code":0,"success":true,"data":{"cursor":"k2","has_more":true,"notes":[
+				{"note_id":"66f000000000000000000009","xsec_token":"T=","type":"video","display_title":"收藏的视频",
+				 "cover":{"url_default":"https://sns-webpic-qc.xhscdn.com/c.jpg","width":1080,"height":1440},
+				 "user":{"nickname":"作者","avatar":"https://sns-avatar-qc.xhscdn.com/a.jpg"},"interact_info":{"liked_count":"1.2万"}}]}}`))
+		case "/api/sns/web/v1/homefeed":
+			_, _ = w.Write([]byte(`{"code":0,"success":true,"data":{"items":[]}}`))
+		default:
+			_, _ = w.Write([]byte(`{"code":0,"success":true,"data":{}}`))
+		}
+	}))
+	ctx := context.Background()
+	ids := func() []string {
+		specs, err := inst.Channels(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, s := range specs {
+			out = append(out, s.ID+"/"+s.Title)
+		}
+		return out
+	}
+	if got := ids(); len(got) != 2 || got[0] != "explore/发现" || got[1] != "video/视频" {
+		t.Fatalf("signed-out channels = %q", got)
+	}
+	// A visitor's web_session (the site hands one to every guest) is not a sign-in.
+	if err := inst.ImportCookie("a1=abc; web_session=visitor"); err != nil {
+		t.Fatal(err)
+	}
+	if a, err := inst.AuthStatus(ctx); err != nil || a.SignedIn || !a.IsGuest {
+		t.Fatalf("guest auth = %+v, %v", a, err)
+	}
+	if got := ids(); len(got) != 2 {
+		t.Fatalf("guest channels = %q", got)
+	}
+	if err := inst.ImportCookie("a1=abc; web_session=s1"); err != nil {
+		t.Fatal(err)
+	}
+	if got := ids(); len(got) != 3 || got[2] != "me/我" {
+		t.Fatalf("signed-in channels = %q", got)
+	}
+	for page := 1; page <= 2; page++ {
+		pg, err := inst.BrowseCatalog(ctx, BrowseQuery{Kind: "me", Page: page, Filters: map[string]string{"tab": "collect"}})
+		if err != nil {
+			t.Fatalf("我/收藏 page %d: %v", page, err)
+		}
+		c := pg.Cards[0]
+		if c.Title != "收藏的视频" || c.PosterAspect != 0.75 || c.AvatarURL != "https://sns-avatar-qc.xhscdn.com/a.jpg" || c.HeatValue != 12000 || !pg.HasMore {
+			t.Fatalf("page %d card = %+v", page, pg)
+		}
+	}
+	if len(gets) != 2 || gets[0] != "u42@" || gets[1] != "u42@k2" {
+		t.Fatalf("collect requests = %q, want u42 from the start, then cursor k2", gets)
+	}
+}
+
+// 视频 reads the web's video channel; when that comes back empty, as it has
+// for a guest, it takes the video notes of 推荐 and pages on through 推荐.
+func TestXHSVideoChannelFallsBackToRecommendVideos(t *testing.T) {
+	var (
+		mu   sync.Mutex
+		seen []string
+	)
+	inst := openXHSAt(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path != "/api/sns/web/v1/homefeed" {
+			_, _ = w.Write([]byte(`{"code":0,"success":true,"data":{}}`))
+			return
+		}
+		var body struct {
+			Category string `json:"category"`
+			Cursor   string `json:"cursor_score"`
+		}
+		b, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(b, &body)
+		mu.Lock()
+		seen = append(seen, body.Category+"@"+body.Cursor)
+		mu.Unlock()
+		if body.Category == "homefeed.video_v3" {
+			_, _ = w.Write([]byte(`{"code":0,"success":true,"data":{"items":[],"has_more":false}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"code":0,"success":true,"data":{"cursor_score":"r` + body.Cursor + `1","has_more":true,"items":[
+			{"id":"66f000000000000000000001","xsec_token":"T=","note_card":{"type":"normal","display_title":"图文"}},
+			{"id":"66f000000000000000000002","xsec_token":"T=","note_card":{"type":"video","display_title":"视频` + body.Cursor + `"}}]}}`))
+	}))
+	ctx := context.Background()
+	for page, want := range []string{"视频", "视频r1"} {
+		pg, err := inst.BrowseCatalog(ctx, BrowseQuery{Kind: "video", Page: page + 1})
+		if err != nil || len(pg.Cards) != 1 || pg.Cards[0].Title != want || !pg.HasMore {
+			t.Fatalf("视频 page %d = %+v, %v", page+1, pg, err)
+		}
+	}
+	if got := strings.Join(seen, " "); got != "homefeed.video_v3@ homefeed_recommend@ homefeed_recommend@r1" {
+		t.Fatalf("requests = %s", got)
+	}
+}

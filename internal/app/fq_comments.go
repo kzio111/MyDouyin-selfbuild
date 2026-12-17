@@ -54,6 +54,20 @@ type fqReplyThread struct {
 	loading bool
 	err     string
 	gen     int
+	auto    autoPager
+}
+
+// Unlike ui.List, a plain scroll container has no EndReached event.
+// Only moving down can request a page, never a redraw after a response.
+type commentScroll struct {
+	ui.ScrollState
+	lastY float32
+}
+
+func (s *commentScroll) reachedEnd() bool {
+	down := s.Y > s.lastY
+	s.lastY = s.Y
+	return down && s.MaxY > 0 && s.MaxY-s.Y <= 160
 }
 
 type fqCommentThread struct {
@@ -71,11 +85,12 @@ type fqCommentThread struct {
 	loading    bool
 	err        string
 	authPrompt bool
-	scroll     ui.ScrollState
+	scroll     commentScroll
 	expanded   map[string]bool
 	replies    map[string]*fqReplyThread
 	liking     map[string]bool
 	gen        int
+	auto       autoPager
 }
 
 func (th *fqCommentThread) effectiveSort() int {
@@ -104,7 +119,7 @@ func (th *fqCommentThread) reset(targetKey string, sort int) {
 	th.loaded = false
 	th.loading = false
 	th.err = ""
-	th.scroll = ui.ScrollState{}
+	th.scroll = commentScroll{}
 	th.expanded = map[string]bool{}
 	th.replies = map[string]*fqReplyThread{}
 	th.liking = map[string]bool{}
@@ -154,6 +169,25 @@ type fqReaderCommentsState struct {
 	paraThread fqCommentThread
 	chapThread fqCommentThread
 	bookThread fqCommentThread
+
+	plugin *pluginComments // a reader plugin's book: the plugin's comments (微信读书的书评)
+}
+
+// fqReaderPluginComments is the comment pane of a reader plugin's book, or
+// nil when the book is MyFanqie's or its plugin serves no comments.
+func (a *app) fqReaderPluginComments(rd *fqReaderState) (*pluginApp, *pluginComments) {
+	p := a.pluginOfSource(rd.sourceID)
+	if p == nil {
+		return nil, nil
+	}
+	if _, ok := p.commentsCapable(); !ok {
+		return nil, nil
+	}
+	cs := &rd.comments
+	if cs.plugin == nil || cs.plugin.workID != rd.bookID {
+		cs.plugin = newPluginComments(rd.bookID)
+	}
+	return p, cs.plugin
 }
 
 func (cs *fqReaderCommentsState) onChapterChanging(sameBook, sameChapter bool) {
@@ -374,6 +408,9 @@ func (a *app) fqReaderToggleComments() {
 		return
 	}
 	rd := &f.reader
+	if p, _ := a.fqReaderPluginComments(rd); p == nil && fq.IsExternalSource(rd.sourceID) {
+		return // a reader plugin's book has no Fanqie comments
+	}
 	cs := &rd.comments
 	cs.open = !cs.open
 	if !cs.open {
@@ -815,6 +852,9 @@ func (a *app) fqToggleLikeComment(f *fqApp, th *fqCommentThread, commentID strin
 // --- Reader Top-Bar Button & Inline Paragraph Bubble ---
 
 func (a *app) fqReaderCommentsBarButton(c *ui.Context, f *fqApp, rd *fqReaderState, rp fqReaderPalette, compact bool) {
+	if p, _ := a.fqReaderPluginComments(rd); p == nil && fq.IsExternalSource(rd.sourceID) {
+		return
+	}
 	active := rd.comments.open
 	var count int64
 	if fqNormSource(rd.sourceID) == fq.BuiltinSourceID {
@@ -1051,8 +1091,9 @@ func (a *app) fqReaderCommentsDrawerContent(c *ui.Context, f *fqApp, rd *fqReade
 	isModal := a.fqCommentsLayoutValue() == fqCommentsLayoutModal
 
 	// Drawer header: title + inline bubble toggle + layout toggle + close
+	pluginBook := fq.IsExternalSource(rd.sourceID)
 	ui.Row(c.Key("fq-rd-cm-hdr")).Padding(12, 12, 10, 16).Gap(6).AlignItems(ui.Center).Children(func() {
-		ui.Text(c, tl("评论")).FontSize(15).FontWeight(700).TextColor(rp.strong).SingleLine()
+		ui.Text(c, tl(onOff(pluginBook, "书评", "评论"))).FontSize(15).FontWeight(700).TextColor(rp.strong).SingleLine()
 		if isBuiltin && cs.summary != nil && cs.summaryItemID == rd.itemID && cs.summary.TotalCount > 0 {
 			ui.Text(c, tl(fmt.Sprintf("本章 %s", fqFormatCompactCount(int64(cs.summary.TotalCount))))).
 				FontSize(11.5).TextColor(rp.faint).SingleLine().Shrink(1).MinWidth(0)
@@ -1096,6 +1137,13 @@ func (a *app) fqReaderCommentsDrawerContent(c *ui.Context, f *fqApp, rd *fqReade
 		}
 	})
 
+	if p, cm := a.fqReaderPluginComments(rd); p != nil {
+		ui.Box(c).Height(1).Background(rp.hairline)
+		ui.Scroll(c.Key("fq-rd-cm-plugin")).Fill().Padding(12, 16, 16, 16).Children(func() {
+			a.pluginCommentsSection(c, p, cm, "")
+		})
+		return
+	}
 	if !isBuiltin {
 		ui.Box(c).Height(1).Background(rp.hairline)
 		a.fqCustomSourceCommentsNotice(c, rp)
@@ -1530,9 +1578,13 @@ func (a *app) fqCommentThreadView(
 
 	ui.Box(c).Height(1).Background(rp.hairline)
 
+	if th.scroll.reachedEnd() && len(th.items) > 0 && th.hasMore && !th.loading && th.err == "" && onMore != nil {
+		onMore()
+	}
+
 	// Scrollable body
 	ui.Scroll(c.Key("fq-cm-list:"+idPrefix+":"+th.targetKey)).Grow(1).MinHeight(0).
-		TrackScroll(&th.scroll).Padding(10, 12, 22, 12).Gap(8).Children(func() {
+		TrackScroll(&th.scroll.ScrollState).Padding(10, 12, 22, 12).Gap(8).Children(func() {
 		if topSlot != nil {
 			topSlot()
 		}
@@ -1562,7 +1614,7 @@ func (a *app) fqCommentThreadView(
 			}
 
 			// Pagination footer
-			ui.Column(c.Key("fq-cm-foot:"+idPrefix)).Padding(10, 8, 8, 8).Center().Gap(8).Children(func() {
+			foot := ui.Column(c.Key("fq-cm-foot:"+idPrefix)).Padding(10, 8, 8, 8).Center().Gap(8).Children(func() {
 				switch {
 				case th.loading:
 					ui.Text(c, tl("正在加载更多评论…")).FontSize(11.5).TextColor(rp.faint)
@@ -1581,6 +1633,9 @@ func (a *app) fqCommentThreadView(
 					ui.Text(c, tl("没有更多评论了")).FontSize(11).TextColor(rp.faint)
 				}
 			})
+			if onMore != nil {
+				th.auto.load(c, foot, len(th.items), th.hasMore && !th.loading && th.err == "", onMore)
+			}
 		}
 	})
 }
@@ -1836,6 +1891,7 @@ func (a *app) fqCommentRepliesBlock(c *ui.Context, f *fqApp, th *fqCommentThread
 			if moreBtn.Clicked() {
 				a.fqLoadMoreReplies(f, th, parent, false)
 			}
+			rt.auto.load(c, moreBtn, len(rt.items), !rt.loading && rt.err == "", func() { a.fqLoadMoreReplies(f, th, parent, false) })
 		case rt.loaded && len(rt.items) == 0:
 			ui.Text(c, tl("暂无回复")).FontSize(11).TextColor(rp.faint)
 		}

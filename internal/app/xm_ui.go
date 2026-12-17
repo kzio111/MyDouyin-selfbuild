@@ -70,6 +70,17 @@ type xmAudioPlayer interface {
 	Close()
 }
 
+// openXMAudioStream opens rawURL as a Ximalaya track's player. A failed
+// open is a nil player: a nil *media.Music in the interface would pass the
+// callers' nil checks and panic in Close (#940).
+func openXMAudioStream(ctx context.Context, rawURL string, opts media.StreamOptions) (xmAudioPlayer, error) {
+	m, err := media.OpenAudio(ctx, rawURL, opts)
+	if err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
 type xmRootKind uint8
 
 const (
@@ -1859,9 +1870,7 @@ func (a *app) xmOpenTrackStream(al xm.Album, tr xm.Track, resume time.Duration, 
 	svc := x.svc
 	openFn := a.openXMAudio
 	if openFn == nil {
-		openFn = func(ctx context.Context, rawURL string, opts media.StreamOptions) (xmAudioPlayer, error) {
-			return media.OpenAudio(ctx, rawURL, opts)
-		}
+		openFn = openXMAudioStream
 	}
 	normOn := a.loudnessNorm
 
@@ -3797,12 +3806,11 @@ func (a *app) xmCommentsPanel(c *ui.Context, x *xmApp) {
 		}
 		return fmt.Sprintf("cm:%d:%s", row, cm.items[row].ID)
 	}
+	more := func() { a.xmLoadComments(cm.trackID, false) }
+	loadOnListEnd(&cm.list, len(cm.items) > 0 && cm.hasMore && !cm.loading && cm.err == "", more)
 	ui.List(c.Key("xm-cm-list:"+cm.trackID), &cm.list, total, func(row int) {
 		if row == len(cm.items) {
-			a.fqListFooter(c, "xm-cm", cm.loading, cm.loaded, len(cm.items), cm.hasMore, cm.err, "暂无评论",
-				func() { a.xmLoadComments(cm.trackID, false) },
-				func() { a.xmLoadComments(cm.trackID, false) },
-			)
+			a.fqListFooter(c, "xm-cm", cm.loading, cm.loaded, len(cm.items), cm.hasMore, cm.err, "暂无评论", more, more)
 			return
 		}
 		item := cm.items[row]

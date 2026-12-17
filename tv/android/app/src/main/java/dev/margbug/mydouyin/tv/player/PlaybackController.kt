@@ -12,6 +12,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
@@ -21,6 +22,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.ExoPlaybackException
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.dash.DashMediaSource
@@ -108,10 +110,12 @@ class PlaybackController(
     /** The notification's 上一个 (-1) / 下一个 (+1) during background video: the owner steps the feed or episodes. */
     private val onSkip: (Int) -> Unit = {},
     /**
-     * An on-demand stream failed to decode again after a rebuild: return true if the owner switched
-     * to a quality the device can decode (#763).
+     * An on-demand stream failed to decode again after a rebuild, or at once when it is beyond every
+     * decoder (#930): return true if the owner switched to a quality the device can decode (#763).
+     * The argument is the failed video's lines (its short side) when known, for a 智能 pick that
+     * names none.
      */
-    private val onVodDecodeFailure: () -> Boolean = { false },
+    private val onVodDecodeFailure: (failedLines: Int?) -> Boolean = { false },
 ) {
     var player: ExoPlayer? by mutableStateOf(null)
         private set
@@ -156,6 +160,24 @@ class PlaybackController(
         private set
 
     val danmaku = DanmakuScheduler()
+    /** The live room's newest chat lines (at most [MAX_LIVE_CHAT]) for the phone player's 弹幕 tab. */
+    var liveChatItems by mutableStateOf<List<DanmakuItem>>(emptyList())
+        private set
+    /** Texts of live comments sent here, whose echo from the room is left out once (#864). */
+    private val liveEchoes = ArrayDeque<String>()
+    /**
+     * 后台听视频: the phone player keeps a video's sound playing after the app leaves the screen.
+     * Only the phone sets it; TV keeps tearing down its hardware decoders on onStop.
+     */
+    var backgroundVideoAudio: Boolean
+        get() = backgroundVideoAudioState
+        set(on) {
+            backgroundVideoAudioState = on
+            // The CPU and Wi-Fi must stay awake to keep streaming with the screen off.
+            session?.let { s -> player?.setWakeMode(wakeModeFor(s)) }
+        }
+    private var backgroundVideoAudioState by mutableStateOf(false)
+    private var appliedBlockRules: List<String>? = null
     private var resumeAtMs = 0L
     private var resumePlaying = true
     private var firstFrameAnchorMs = 0L
@@ -223,6 +245,8 @@ class PlaybackController(
         closeLive()
         closeCoreSession()
         danmaku.clear()
+        liveChatItems = emptyList()
+        liveEchoes.clear()
         loadedSegments.clear()
         switching = true
         pausedForSleep = false
@@ -298,8 +322,7 @@ class PlaybackController(
         if (!switching && !endedFired) reportProgress(flush = true)
         // Media3 fixes the codec selector when the player is built.
         if (this.session.needsAmlogicHevcWorkaround != session.needsAmlogicHevcWorkaround) {
-            player?.removeListener(listener)
-            player?.release()
+            player?.let(::releaseForRebuild)
             player = null
         }
         applyOpenedState(session, request, startAtSec, origin)
@@ -364,7 +387,7 @@ class PlaybackController(
     }
 
     fun close() {
-        if (!switching) reportProgress(flush = true)
+        if (!switching && !endedFired) reportProgress(flush = true)
         progressJob?.cancel()
         firstFrameJob?.cancel()
         firstFrameJob = null
@@ -390,6 +413,8 @@ class PlaybackController(
         error = null
         cues = null
         danmaku.clear()
+        liveChatItems = emptyList()
+        liveEchoes.clear()
         speedOverride = null
         boosted = false
         resetLiveRecovery()
@@ -404,15 +429,22 @@ class PlaybackController(
     internal val diagnostics = PlaybackDiagnostics { session }
     private var recoveredSessionId: String? = null
 
-    private fun onVodCodecOrFreezeError(s: PlaySession, reason: String): Boolean {
+    private fun onVodCodecOrFreezeError(
+        s: PlaySession,
+        reason: String,
+        failed: Format? = player?.videoFormat,
+        beyondDevice: Boolean = false,
+    ): Boolean {
         if (player == null || s.isLive || s.source == Mode.XIMALAYA) return false
-        if (recoveredSessionId != s.sessionId) {
+        // A format past every decoder's declared profile or level fails the same way on a fresh
+        // player, as High@5.2 AVC on MTK tablets (#930): step down at once instead.
+        if (!beyondDevice && recoveredSessionId != s.sessionId) {
             recoveredSessionId = s.sessionId
             return rebuildPlayer(s, "codec_recovery $reason")
         }
         // Media3 already tried every decoder for this format, so the rebuild failing too means the
         // stream is beyond this device, as 1080P High@5.1 AVC on old Amlogic boxes (#763).
-        if (!onVodDecodeFailure()) return false
+        if (!onVodDecodeFailure(failed?.lines())) return false
         diagnostics.record("quality_fallback $reason")
         return true
     }
@@ -428,12 +460,22 @@ class PlaybackController(
             resumeAtMs = p.currentPosition.coerceAtLeast(0)
             resumePlaying = play ?: p.playWhenReady
             diagnostics.record("$event @${resumeAtMs}ms")
-            p.removeListener(listener)
-            p.release()
+            releaseForRebuild(p)
             player = null
             resume()
         }
         return true
+    }
+
+    /**
+     * The player is about to be replaced while the view still shows it: the old codec lets go of the
+     * surface before the new player attaches, so the new codec's `setOutputSurface` does not find it
+     * still connected (#930).
+     */
+    private fun releaseForRebuild(p: ExoPlayer) {
+        p.removeListener(listener)
+        p.clearVideoSurface()
+        p.release()
     }
 
     internal fun handlePlayerError(e: PlaybackException) {
@@ -445,8 +487,13 @@ class PlaybackController(
             when (e.errorCode) {
                 PlaybackException.ERROR_CODE_DECODING_FAILED,
                 PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
-                PlaybackException.ERROR_CODE_DECODING_RESOURCES_RECLAIMED ->
-                    if (onVodCodecOrFreezeError(s, e.errorCodeName)) return
+                PlaybackException.ERROR_CODE_DECODING_RESOURCES_RECLAIMED -> {
+                    val video = (e as? ExoPlaybackException)
+                        ?.takeIf { it.type == ExoPlaybackException.TYPE_RENDERER && MimeTypes.isVideo(it.rendererFormat?.sampleMimeType) }
+                    val failed = video?.rendererFormat ?: player?.videoFormat
+                    val beyondDevice = video?.rendererFormatSupport == C.FORMAT_EXCEEDS_CAPABILITIES
+                    if (onVodCodecOrFreezeError(s, e.errorCodeName, failed, beyondDevice)) return
+                }
             }
         }
         if (s?.isLive == true) {
@@ -496,14 +543,15 @@ class PlaybackController(
     }
 
     /**
-     * Pure-audio Ximalaya uses no hardware video decoder, so it stays alive across onStop (#463); with
-     * 后台播放 on, so does a playing video, as sound only (#752).
+     * Pure-audio Ximalaya uses no hardware video decoder, so it stays alive across onStop (#463);
+     * a video does too when 后台播放 (#752) is on while playing or while the phone's
+     * [backgroundVideoAudio] toggle is active.
      */
     internal fun shouldKeepAliveOnSuspend(): Boolean {
         val p = player ?: return false
         val s = session ?: return false
         if (error != null || pausedForSleep) return false
-        return s.source == Mode.XIMALAYA || (settings().backgroundPlayback && p.playWhenReady)
+        return s.source == Mode.XIMALAYA || backgroundVideoAudio || (settings().backgroundPlayback && p.playWhenReady)
     }
 
     /** A video playing on with the app off screen decodes no frames and keeps the network awake (#752). */
@@ -513,8 +561,11 @@ class PlaybackController(
         if ((C.TRACK_TYPE_VIDEO in params.disabledTrackTypes) != soundOnly) {
             p.trackSelectionParameters = params.buildUpon().setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, soundOnly).build()
         }
-        p.setWakeMode(if (s.source == Mode.XIMALAYA || soundOnly) C.WAKE_MODE_NETWORK else C.WAKE_MODE_NONE)
+        p.setWakeMode(if (s.source == Mode.XIMALAYA || soundOnly || backgroundVideoAudio) C.WAKE_MODE_NETWORK else C.WAKE_MODE_NONE)
     }
+
+    private fun wakeModeFor(s: PlaySession) =
+        if (s.source == Mode.XIMALAYA || backgroundVideoAudio) C.WAKE_MODE_NETWORK else C.WAKE_MODE_NONE
 
     /** Activity onStop: free video decoders, or keep pure-audio Ximalaya running in the background. */
     fun suspend() {
@@ -737,12 +788,16 @@ class PlaybackController(
         val p = player ?: return
         val dur = p.duration.takeIf { it != C.TIME_UNSET } ?: Long.MAX_VALUE
         p.seekTo((p.currentPosition + seconds * 1000L).coerceIn(0, dur))
+        if (!switching && session?.source == Mode.HONGGUO) reportProgress(flush = true)
     }
 
     fun seekTo(positionMs: Long) {
         if (session?.isLive != false) return
         val duration = durationMs()
-        if (duration > 0) player?.seekTo(positionMs.coerceIn(0, duration))
+        if (duration > 0) {
+            player?.seekTo(positionMs.coerceIn(0, duration)) ?: return
+            if (!switching && session?.source == Mode.HONGGUO) reportProgress(flush = true)
+        }
     }
 
     fun setPlaybackSpeed(value: Float) {
@@ -822,34 +877,16 @@ class PlaybackController(
         p.prepare()
     }
 
-    private fun mediaSource(s: PlaySession): MediaSource {
-        // Streams come from the core's loopback media server: its client skips the system proxy.
-        val core = checkNotNull(client()) { "core stopped" }
-        val http = OkHttpDataSource.Factory(core.http).setDefaultRequestProperties(s.headers)
-        val item = MediaItem.Builder().setUri(s.streamUrl).apply {
-            when (s.streamKind) {
-                StreamType.HLS -> setMimeType(MimeTypes.APPLICATION_M3U8)
-                StreamType.DASH -> setMimeType(MimeTypes.APPLICATION_MPD)
-                StreamType.PROGRESSIVE -> Unit
-            }
-            if (s.isLive) setLiveConfiguration(MediaItem.LiveConfiguration.Builder().setTargetOffsetMs(4_000).build())
-        }.build()
-        val video = when (s.streamKind) {
-            StreamType.HLS -> HlsMediaSource.Factory(http).setAllowChunklessPreparation(true).createMediaSource(item)
-            StreamType.DASH -> DashMediaSource.Factory(http).createMediaSource(item)
-            StreamType.PROGRESSIVE -> ProgressiveMediaSource.Factory(http).createMediaSource(item)
-        }
-        if (s.audioUrl.isEmpty()) return video
-        val audio = ProgressiveMediaSource.Factory(http).createMediaSource(MediaItem.fromUri(s.audioUrl))
-        return MergingMediaSource(true, video, audio)
-    }
+    private fun mediaSource(s: PlaySession): MediaSource = buildMediaSource(checkNotNull(client()) { "core stopped" }, s)
 
     private fun loadOverlays(s: PlaySession) {
         danmaku.clear()
+        liveChatItems = emptyList()
+        liveEchoes.clear()
         loadedSegments.clear()
         closeLive()
         val prefs = settings()
-        danmaku.density = prefs.danmakuDensity
+        applyDanmakuPrefs(prefs)
         if (s.danmaku.supported && prefs.danmakuEnabled) {
             when (s.danmaku.mode) {
                 DanmakuMode.VOD -> loadSegmentFor(resumeAtMs)
@@ -889,18 +926,42 @@ class PlaybackController(
                 override fun onMessage(webSocket: WebSocket, text: String) {
                     val items = parseLiveFrame(text)
                     if (items.isEmpty()) return
-                    scope.launch(Dispatchers.Main) {
-                        val now = SystemClock.uptimeMillis()
-                        items.forEach { danmaku.pushLive(it, now) }
-                    }
+                    scope.launch(Dispatchers.Main) { onLiveFrame(s.sessionId, items) }
                 }
             })
         }.getOrNull()
     }
 
+    /** A live room's lines fly over the picture and join the chat list, blocked words left out of the chat. */
+    internal fun onLiveFrame(sessionId: String, items: List<DanmakuItem>, nowMs: Long = SystemClock.uptimeMillis()) {
+        if (session?.sessionId != sessionId) return
+        val fresh = if (liveEchoes.isEmpty()) items else items.filterNot { liveEchoes.remove(it.text.trim()) }
+        fresh.forEach { danmaku.pushLive(it, nowMs) }
+        val chat = fresh.filterNot { danmaku.isBlocked(it.text) }
+        if (chat.isNotEmpty()) liveChatItems = (liveChatItems + chat).takeLast(MAX_LIVE_CHAT)
+    }
+
+    /** The user's own live comment, shown at once in the chat and over the picture; the room's echo of it is left out (#864). */
+    fun echoLiveComment(sessionId: String, item: DanmakuItem, nowMs: Long = SystemClock.uptimeMillis()) {
+        if (session?.sessionId != sessionId) return
+        liveEchoes.addLast(item.text.trim())
+        while (liveEchoes.size > MAX_LIVE_ECHOES) liveEchoes.removeFirst()
+        danmaku.pushLive(item, nowMs)
+        liveChatItems = (liveChatItems + item).takeLast(MAX_LIVE_CHAT)
+    }
+
     private fun closeLive() {
         liveSocket?.cancel()
         liveSocket = null
+    }
+
+    /** Density and the core's `danmakuBlock` words, which also clear blocked lines already on screen. */
+    private fun applyDanmakuPrefs(prefs: TvSettings) {
+        danmaku.density = prefs.danmakuDensity
+        if (prefs.danmakuBlock == appliedBlockRules) return
+        appliedBlockRules = prefs.danmakuBlock
+        danmaku.setBlockRules(prefs.danmakuBlock)
+        liveChatItems = liveChatItems.filterNot { danmaku.isBlocked(it.text) }
     }
 
     private fun closeCoreSession(sessionId: String? = activeCoreSessionId) {
@@ -931,6 +992,12 @@ class PlaybackController(
                 snapshotFlow { settings() }.collect { prefs ->
                     val s = session ?: return@collect
                     syncAudioGain(s, prefs)
+                    applyDanmakuPrefs(prefs)
+                    // Turning danmaku on mid-stream joins the live room; off leaves it.
+                    if (s.danmaku.mode == DanmakuMode.LIVE && s.danmaku.supported && !switching) {
+                        if (prefs.danmakuEnabled && liveSocket == null && player != null) openLiveDanmaku(s)
+                        else if (!prefs.danmakuEnabled) closeLive()
+                    }
                     val p = player ?: return@collect
                     if (p.playbackParameters.speed != rate) p.setPlaybackSpeed(rate)
                 }
@@ -1000,6 +1067,9 @@ class PlaybackController(
         if (!ep.watched) session = s.copy(episodes = s.episodes.withWatched(setOf(ep.id)))
     }
 
+    internal var hongguoReport: Job? = null
+        private set
+
     private fun reportProgress(finished: Boolean = false, flush: Boolean = false) {
         val s = session ?: return
         val r = request ?: return
@@ -1020,21 +1090,27 @@ class PlaybackController(
             episode = if (s.episodes.isNotEmpty()) s.currentEpisodeIndex + 1 else base.episode,
             totalEpisodes = s.episodes.size.takeIf { it > 0 } ?: base.totalEpisodes,
         )
+        val episode = s.episodes.firstOrNull { it.index == s.currentEpisodeIndex }
         val report = ProgressReport(
             sessionId = s.sessionId,
             source = s.source,
             id = s.id,
             episodeIndex = r.episodeIndex.takeIf { s.episodes.isEmpty() } ?: s.currentEpisodeIndex,
-            ref = s.episodes.firstOrNull { it.index == s.currentEpisodeIndex }?.ref ?: 0,
+            episodeId = if (s.source == Mode.HONGGUO) episode?.id.orEmpty() else "",
+            ref = episode?.ref ?: 0,
             positionSec = pos,
             durationSec = dur,
             finished = finished,
             flush = flush,
             card = card,
         )
-        scope.launch {
+        // Keep a periodic report from landing after a later seek, switch or close.
+        val previous = if (s.source == Mode.HONGGUO) hongguoReport else null
+        val saved = scope.launch {
+            previous?.join()
             runCatching { c.reportProgress(report) }.onFailure { Log.w("Playback", "progress report failed: ${it.message}") }
         }
+        if (s.source == Mode.HONGGUO) hongguoReport = saved
     }
 
     companion object {
@@ -1048,6 +1124,8 @@ class PlaybackController(
         const val DEFAULT_TARGET_BUFFER_BYTES = 32 * 1024 * 1024
         const val MAX_BEHIND_LIVE_WINDOW_RECOVERIES = 3
         const val BEHIND_LIVE_WINDOW_RESET_MS = 30_000L
+        const val MAX_LIVE_CHAT = 80
+        private const val MAX_LIVE_ECHOES = 8
 
         internal fun targetBufferBytes(isLowRamDevice: Boolean): Int =
             if (isLowRamDevice) LOW_RAM_TARGET_BUFFER_BYTES else DEFAULT_TARGET_BUFFER_BYTES
@@ -1066,6 +1144,29 @@ class PlaybackController(
             runCatching { listOf(CoreJson.decodeFromString(DanmakuItem.serializer(), text)) }.getOrNull()
                 ?: runCatching { CoreJson.decodeFromString(DanmakuPage.serializer(), text).items }.getOrDefault(emptyList())
     }
+}
+
+/** The Media3 source for [s]: the main player and the live grid's extra rooms open streams alike. */
+@OptIn(UnstableApi::class)
+internal fun buildMediaSource(core: CoreClient, s: PlaySession): MediaSource {
+    // Streams come from the core's loopback media server: its client skips the system proxy.
+    val http = OkHttpDataSource.Factory(core.http).setDefaultRequestProperties(s.headers)
+    val item = MediaItem.Builder().setUri(s.streamUrl).apply {
+        when (s.streamKind) {
+            StreamType.HLS -> setMimeType(MimeTypes.APPLICATION_M3U8)
+            StreamType.DASH -> setMimeType(MimeTypes.APPLICATION_MPD)
+            StreamType.PROGRESSIVE -> Unit
+        }
+        if (s.isLive) setLiveConfiguration(MediaItem.LiveConfiguration.Builder().setTargetOffsetMs(4_000).build())
+    }.build()
+    val video = when (s.streamKind) {
+        StreamType.HLS -> HlsMediaSource.Factory(http).setAllowChunklessPreparation(true).createMediaSource(item)
+        StreamType.DASH -> DashMediaSource.Factory(http).createMediaSource(item)
+        StreamType.PROGRESSIVE -> ProgressiveMediaSource.Factory(http).createMediaSource(item)
+    }
+    if (s.audioUrl.isEmpty()) return video
+    val audio = ProgressiveMediaSource.Factory(http).createMediaSource(MediaItem.fromUri(s.audioUrl))
+    return MergingMediaSource(true, video, audio)
 }
 
 /**
@@ -1132,3 +1233,6 @@ internal class LiveStallTracker(
         const val COOLDOWN_MS = 20_000L
     }
 }
+
+/** A video format's lines (its short side: 1080 for 1922×1080), or null when it has no size. */
+private fun Format.lines(): Int? = minOf(width, height).takeIf { it > 0 }
