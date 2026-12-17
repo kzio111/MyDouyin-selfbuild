@@ -76,6 +76,9 @@ var enTextSettings = map[string]string{
 	"点赞不计入通知红点":   "Leave likes out of the notification badge",
 	"点赞不计入通知红点开关": "Leave likes out of the notification badge toggle",
 	"通知铃铛的未读数只算评论、回复与关注，下次启动生效": "The bell counts only comments, replies and follows; takes effect on next launch",
+	"默认展开抖音直播互动面板":              "Open Douyin live chat by default",
+	"默认展开抖音直播互动面板开关":            "Open Douyin live chat by default toggle",
+	"在直播间手动开关面板也会更新此设置":         "Opening or closing chat in a live room also updates this setting",
 	"互动面板位置": "Comments & chat position",
 	"抖音和 B 站的评论区在视频右侧还是下方展开；下方展开时拖动分隔条调高度，适合竖屏": "Show Douyin and Bilibili comments to the right of the video or below it. When below, drag the divider to resize; good for vertical videos",
 	"下方":       "Below",
@@ -430,7 +433,7 @@ var enTextSettings = map[string]string{
 	"关于与更新":  "About & Updates",
 	"播放与过滤":  "Playback & Filters",
 	"播完自动连播": "Auto-play next",
-	"当前视频结束后自动切到下一个": "Play the next video when the current one ends",
+	"抖音、TikTok 等短视频与 B 站分 P、合集、播放列表各自开关": "Separate switches for Douyin, TikTok and other short videos, and for Bilibili parts, collections and playlists",
 	"跳过直播间": "Skip live streams",
 	"推荐与关注流自动跳过直播，直播页不受影响": "Skip live rooms in For You and Following feeds (Live page unaffected)",
 	"推荐流自动跳过广告与带货推广":       "Skip promoted and shopping ads in the For You feed",
@@ -683,4 +686,31 @@ var enTextSettings = map[string]string{
 	"红果短剧（MyHongguo）":     "Hongguo (MyHongguo)",
 	"影视（MyTV / TVBox）":    "Movies & TV (MyTV / TVBox)",
 	"不分模式（窗口、设置、更新、快捷键等）": "General (window, settings, updates, shortcuts)",
+
+	// B 站连播 (#949)
+	"B 站":     "Bilibili",
+	"B 站连播开关": "Bilibili autoplay toggle",
+
+	// 超 100% 音量增益 (#922)
+	"超 100% 音量增益":   "Volume over 100%",
+	"超 100% 音量增益开关": "Volume over 100% toggle",
+	"音量上限选择":        "Maximum volume",
+	"所有播放器的音量可调到上限，超出 100% 的部分经软限幅防爆音；部分音源受系统播放器限制仍为 100%": "Every player's volume goes up to the maximum; a soft limiter keeps the part over 100% from clipping. Some sources stay at 100% where the system player allows no more",
+
+	// 播放时鼠标右键切换全屏 (#963)
+	"播放时鼠标右键切换全屏 / 退出全屏": "Right-click the video to enter / exit full screen",
+	"在播放画面上单击右键进入或退出全屏，画面上的右键菜单不再弹出；B 站另设了「B 站画面右键单击 / 双击」时以 B 站设置为准": "A right click on a playing video enters or exits full screen instead of opening the picture's menu. Bilibili's own right-click actions on the picture take precedence when set",
+	"鼠标右键切换全屏开关": "Right-click full screen toggle",
+
+	// Ctrl + 鼠标滚轮缩放界面 (#965)
+	"允许 Ctrl + 鼠标滚轮缩放界面": "Ctrl + mouse wheel zooms the interface",
+	"按住 Ctrl（macOS 上 Ctrl 或 ⌘）滚动滚轮放大或缩小界面，右上角短暂显示百分比，Ctrl + 0（macOS ⌘0）恢复 100%；开启后这个组合键不再翻页、切视频、调音量或缩放视频画面": "Hold Ctrl (Ctrl or ⌘ on macOS) and turn the wheel to zoom the interface in or out; the top right corner shows the percentage briefly, and Ctrl + 0 (⌘0 on macOS) goes back to 100%. Turned on, this combination no longer scrolls, switches videos, changes the volume or zooms the video picture",
+	"Ctrl + 鼠标滚轮缩放界面开关": "Ctrl + mouse wheel zoom toggle",
+	"滚轮缩放步进":            "Wheel zoom step",
+	"滚轮每转一格放大或缩小的幅度":    "How much one notch of the wheel zooms in or out",
+	"滚轮缩放步进选择":          "Wheel zoom step",
+	"滚轮缩放范围":            "Wheel zoom range",
+	"滚轮最多缩小和放大到的比例":     "The smallest and largest zoom the wheel goes to",
+	"滚轮最小缩放":            "Smallest wheel zoom",
+	"滚轮最大缩放":            "Largest wheel zoom",
 }

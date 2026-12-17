@@ -2159,6 +2159,9 @@ func (a *app) liveCellStage(c *ui.Context, l *liveApp, cell *liveCell, paneKey s
 	// picture, as on Douyin's stage, and zoomed in, a drag moves it (#933).
 	zoom := &cell.zoom
 	stage.HandleInput(func(ev ui.InputEvent) bool {
+		if a.zoomWheel(ev) {
+			return true
+		}
 		if z := zoom.level(); hasRoom {
 			if next, ok := wheelZoom(ev, z); ok {
 				if next != z {
@@ -2167,6 +2170,16 @@ func (a *app) liveCellStage(c *ui.Context, l *liveApp, cell *liveCell, paneKey s
 				}
 				return true
 			}
+		}
+		if overPicture := ev.Y < bounds.H-liveCellBarHeight && !(inFullScreen && ev.Y <= 48); hasRoom && overPicture &&
+			a.rightClickFullScreenInput(ev, func() {
+				if lw != nil {
+					lw.toggleFullScreen()
+				} else {
+					a.liveToggleFullScreen(slotIdx)
+				}
+			}) {
+			return true
 		}
 		if ev.Kind == ui.InputPointerDown && ev.Button == 0 {
 			l.focusCell(cell)
