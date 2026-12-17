@@ -57,7 +57,20 @@ jobs:
           git config user.name  "selfbuild"
           git config user.email "selfbuild@users.noreply.github.com"
           git fetch --no-tags "$UPSTREAM" "$UPSTREAM_BRANCH"
-          git merge --no-edit FETCH_HEAD
+          git config merge.ours.driver true
+          if ! git merge --no-edit FETCH_HEAD; then
+            # Upstream edits its own workflows, which this fork deleted. Keep them deleted so the
+            # merge can finish; fail only if a file outside .github/workflows is still unmerged.
+            for f in $(git diff --name-only --diff-filter=U | grep '^\.github/workflows/' || true); do
+              git rm -f --quiet -- "$f" || true
+            done
+            if [ -n "$(git diff --name-only --diff-filter=U)" ]; then
+              echo "::error::unresolved merge conflicts:"
+              git diff --name-only --diff-filter=U
+              exit 1
+            fi
+            git commit --no-edit
+          fi
           bash tools/apply-hevc-patch.sh
           if git rev-parse -q --verify HEAD^2 >/dev/null; then
             # GITHUB_TOKEN may not add or update files under .github/workflows, and upstream
