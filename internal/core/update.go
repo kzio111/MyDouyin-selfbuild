@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"douyin/internal/netproxy"
@@ -544,49 +545,160 @@ func (c *Core) cancelDownload(*http.Request) (any, error) {
 // downloadAPK fetches asset into dir as a .part file, checks its SHA-256 and
 // renames it, so dir never holds a cut-off APK. It first clears root, where
 // earlier updates left their APKs.
+//
+// The transfer is retried across the release bases: a source that stalls (no bytes for 15 s)
+// or errors is abandoned, and the next one resumes from the bytes already written (HTTP
+// Range) instead of starting over.
 func downloadAPK(ctx context.Context, root, dir, asset, sum string, progress func(done, total int64)) (string, error) {
 	_ = os.RemoveAll(root)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
-	resp, err := releaseOpen(ctx, asset)
-	if err != nil {
-		return "", fmt.Errorf("下载失败：%w", err)
-	}
-	defer resp.Body.Close()
 	part := filepath.Join(dir, asset+".part")
 	f, err := os.Create(part)
 	if err != nil {
 		return "", err
 	}
-	h := sha256.New()
-	w := &progressWriter{total: resp.ContentLength, report: progress}
-	_, err = io.Copy(io.MultiWriter(f, h, w), resp.Body)
-	if cerr := f.Close(); err == nil {
-		err = cerr
+	bases := releaseBasesOrdered()
+	if len(bases) == 0 {
+		bases = releaseBases()
 	}
+	var lastErr error
+	for round := 0; round < 2; round++ {
+		for _, base := range bases {
+			if ctx.Err() != nil {
+				break
+			}
+			done, de := downloadFromBase(ctx, base, asset, f, progress)
+			if de == nil && done {
+				if cerr := f.Close(); cerr != nil {
+					os.Remove(part)
+					return "", cerr
+				}
+				if err := verifyDownloadedFile(part, sum); err != nil {
+					os.Remove(part)
+					return "", err
+				}
+				final := filepath.Join(dir, asset)
+				if err := os.Rename(part, final); err != nil {
+					return "", err
+				}
+				return final, nil
+			}
+			if de != nil {
+				lastErr = de
+			}
+		}
+	}
+	f.Close()
+	os.Remove(part)
+	if lastErr == nil {
+		lastErr = errors.New("所有下载源都不可用")
+	}
+	return "", fmt.Errorf("下载中断：%w", lastErr)
+}
+
+// downloadFromBase fetches asset from base, resuming at the current size of f.
+func downloadFromBase(ctx context.Context, base, asset string, f *os.File, progress func(done, total int64)) (bool, error) {
+	off, err := f.Seek(0, io.SeekCurrent)
 	if err != nil {
-		os.Remove(part)
-		return "", fmt.Errorf("下载中断：%w", err)
+		return false, err
 	}
-	if hex.EncodeToString(h.Sum(nil)) != sum {
-		os.Remove(part)
-		return "", errors.New("安装包校验失败（SHA-256 不符），请重试")
+	reqCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, base+asset, nil)
+	if err != nil {
+		return false, err
 	}
-	final := filepath.Join(dir, asset)
-	if err := os.Rename(part, final); err != nil {
-		return "", err
+	if off > 0 {
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", off))
 	}
-	return final, nil
+	resp, err := updateClient.Do(req)
+	if err != nil {
+		return false, err
+	}
+	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusOK:
+		if off > 0 {
+			if err := f.Truncate(0); err != nil {
+				return false, err
+			}
+			if _, err := f.Seek(0, io.SeekStart); err != nil {
+				return false, err
+			}
+			off = 0
+		}
+	case http.StatusPartialContent:
+		if off == 0 {
+			if err := f.Truncate(0); err != nil {
+				return false, err
+			}
+			if _, err := f.Seek(0, io.SeekStart); err != nil {
+				return false, err
+			}
+		}
+	default:
+		return false, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	total := off + resp.ContentLength
+	if resp.ContentLength < 0 {
+		total = -1
+	}
+	var lastActive int64
+	atomic.StoreInt64(&lastActive, time.Now().UnixNano())
+	stopWatch := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(2 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopWatch:
+				return
+			case <-ticker.C:
+				if time.Since(time.Unix(0, atomic.LoadInt64(&lastActive))) > 15*time.Second {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	defer close(stopWatch)
+	buf := make([]byte, 64*1024)
+	written := off
+	for {
+		n, er := resp.Body.Read(buf)
+		if n > 0 {
+			if _, werr := f.Write(buf[:n]); werr != nil {
+				return false, werr
+			}
+			written += int64(n)
+			atomic.StoreInt64(&lastActive, time.Now().UnixNano())
+			if progress != nil {
+				progress(written, total)
+			}
+		}
+		if er == io.EOF {
+			return true, nil
+		}
+		if er != nil {
+			return false, er
+		}
+	}
 }
 
-type progressWriter struct {
-	done, total int64
-	report      func(done, total int64)
-}
-
-func (p *progressWriter) Write(b []byte) (int, error) {
-	p.done += int64(len(b))
-	p.report(p.done, p.total)
-	return len(b), nil
+func verifyDownloadedFile(path, want string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return err
+	}
+	if hex.EncodeToString(h.Sum(nil)) != want {
+		return errors.New("安装包校验失败（SHA-256 不符），请重试")
+	}
+	return nil
 }
