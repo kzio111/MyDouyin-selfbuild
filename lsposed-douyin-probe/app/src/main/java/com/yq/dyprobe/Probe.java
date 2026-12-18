@@ -9,6 +9,8 @@ public final class Probe {
     private static final Probe INSTANCE = new Probe();
 
     private final Facts facts = new Facts();
+    private MediaCodec factsCodec;
+
 
     private final java.util.Map<MediaCodec, Boolean> videoCodecs =
             java.util.Collections.synchronizedMap(new java.util.WeakHashMap<MediaCodec, Boolean>());
@@ -57,14 +59,23 @@ public final class Probe {
      * the HUD cannot keep showing a video that is no longer playing.
      */
     public void onVideoCodecReleased(MediaCodec codec) {
-        synchronized (this) {
-            facts.reset();
-        }
-        synchronized (idleLock) {
-            idle = true;
-            idleSince = SystemClock.elapsedRealtime();
-        }
         BitrateMeter.get().onCodecReleased(codec);
+        boolean active;
+        synchronized (this) {
+            // A warm phone-feed player can release its decoder while another one is playing;
+            // only the decoder that supplied the HUD clears it.
+            active = codec == null || codec == factsCodec;
+            if (active) {
+                facts.reset();
+                factsCodec = null;
+            }
+        }
+        if (active) {
+            synchronized (idleLock) {
+                idle = true;
+                idleSince = SystemClock.elapsedRealtime();
+            }
+        }
     }
 
     /** MediaCodec.configure(): the most trustworthy source for codec and coded resolution. */
@@ -124,7 +135,8 @@ public final class Probe {
             }
             if (Codec.isVideoMime(mime)) {
                 markVideoCodec(codec);
-                BitrateMeter.get().setCodec(codec);
+                factsCodec = codec;
+                BitrateMeter.get().register(codec);
             }
             if (name != null && !name.isEmpty()) {
                 facts.decoder = name;
