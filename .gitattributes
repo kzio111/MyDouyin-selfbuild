@@ -4,3 +4,5 @@
 *.yml text eol=lf
 # Keep this fork's update logic on conflicts with upstream.
 internal/core/update.go merge=ours
+# Keep our relaxed JNI export check when upstream edits the core build script.
+scripts/build-android-tv-core.sh merge=ours

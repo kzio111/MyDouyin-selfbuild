@@ -127,13 +127,14 @@ build() {
 	local header
 	header="$("$READELF" -h "$so")"
 	grep -q 'Type:[[:space:]]*DYN' <<<"$header" || { echo "$so is not an ELF shared library" >&2; exit 1; }
-	local syms
+	local syms missing
 	syms="$("$READELF" --dyn-syms -W "$so" | awk '$5=="GLOBAL" && $7!="UND" {print $8}' | grep '^Java_' | sort)"
-	local want
-	want="$(printf '%s\n' "${SYMBOLS[@]}" | sort)"
-	if [[ "$syms" != "$want" ]]; then
-		echo "$so exports:" >&2; echo "$syms" >&2
-		echo "want:" >&2; echo "$want" >&2
+	# The mygo runtime inside the core exports its own Java_* JNI symbols too, so only
+	# require the three CoreBridge entry points to be present instead of an exact match.
+	missing="$(comm -23 <(printf '%s\n' "${SYMBOLS[@]}" | sort) <(printf '%s\n' "$syms") || true)"
+	if [[ -n "$missing" ]]; then
+		echo "$so is missing JNI exports:" >&2; echo "$missing" >&2
+		echo "exports were:" >&2; echo "$syms" >&2
 		exit 1
 	fi
 	local align
