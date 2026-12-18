@@ -68,10 +68,12 @@ type settings struct {
 	BiliDefaultSpeed      float64       `json:"biliDefaultSpeed,omitempty"` // B 站全局默认倍速 (#576); 0 = 记住上次
 	VolumeStepPercent     int           `json:"volumeStepPercent,omitempty"`
 	WheelVolumeStepPct    int           `json:"wheelVolumeStepPct,omitempty"` // 滚轮音量步进 (#1000)
+	SeekStepSec           int           `json:"seekStepSec,omitempty"`        // 快进 / 快退步进 (#1046)
 	VolumeBoost           bool          `json:"volumeBoost,omitempty"`        // 超 100% 音量增益 (#922)
 	VolumeMax             int           `json:"volumeMax,omitempty"`          // its ceiling in percent, one of volumeMaxSteps
 	SpeedStep             float64       `json:"speedStep,omitempty"`          // 调速步进 of the speed keys
 	BoostRate             float64       `json:"boostRate,omitempty"`          // 长按前进倍速 while → is held (#518)
+	HoldForward           string        `json:"holdForward,omitempty"`        // 长按前进键行为: "" boosts, "seek" keeps seeking (#1045)
 	Muted                 bool          `json:"muted"`
 	AutoUpdate            bool          `json:"autoUpdate"`
 	AutoDownloadUpdate    bool          `json:"autoDownloadUpdate,omitempty"`
@@ -167,6 +169,9 @@ type settings struct {
 	Lang                  string        `json:"lang,omitempty"`                  // 界面语言: "" for Chinese, "en" for English (#228)
 
 	IsolatedSearch map[hub.Source]bool `json:"isolatedSearch,omitempty"`
+
+	// CommentFind is 评论区查找's 加载更多 and 自动加载更多评论 (#1048).
+	CommentFind commentFindPrefs `json:"commentFind,omitzero"`
 
 	// DanmakuByMode is each mode's own 弹 by appMode.String; a mode left out
 	// keeps Danmaku, the one 弹 all modes shared before (#771).
@@ -314,6 +319,8 @@ func (s settings) equal(other settings) bool {
 		s.PluginAutoUpdate == other.PluginAutoUpdate &&
 		s.VolumeStepPercent == other.VolumeStepPercent &&
 		s.WheelVolumeStepPct == other.WheelVolumeStepPct &&
+		s.SeekStepSec == other.SeekStepSec &&
+		s.HoldForward == other.HoldForward &&
 		s.VolumeBoost == other.VolumeBoost &&
 		normalizeVolumeMax(s.VolumeMax) == normalizeVolumeMax(other.VolumeMax) &&
 		s.SpeedStep == other.SpeedStep &&
@@ -377,6 +384,7 @@ func (s settings) equal(other settings) bool {
 		s.LiveChatHidden == other.LiveChatHidden &&
 		s.TurnToastsOff == other.TurnToastsOff &&
 		s.WorksStepOff == other.WorksStepOff &&
+		s.CommentFind.normal() == other.CommentFind.normal() &&
 		s.KeyHintsOff == other.KeyHintsOff &&
 		s.KeyHintKey == other.KeyHintKey &&
 		s.CommentsBelow == other.CommentsBelow &&
@@ -828,6 +836,8 @@ func (a *app) loadSettings(file string) {
 	a.applyRate()
 	a.volumeStepPct = s.VolumeStepPercent
 	a.wheelStepPct = s.WheelVolumeStepPct
+	a.seekStepSec = s.SeekStepSec
+	a.holdForward = onOff(s.HoldForward == holdForwardSeekID, holdSeek, holdBoost)
 	a.speedStep = s.SpeedStep
 	a.setKeyBindings(resolveKeys(s.KeyBindings))
 	a.videoMutes.load(s.MutedVideos)
@@ -856,6 +866,7 @@ func (a *app) loadSettings(file string) {
 	a.setLiveChatHidden(s.LiveChatHidden)
 	a.turnToastsOff = s.TurnToastsOff
 	a.worksStepOff = s.WorksStepOff
+	a.commentFindPrefs = s.CommentFind
 	a.keyHintsOff, a.keyHintTrigger = s.KeyHintsOff, parseKeyHintTrigger(s.KeyHintKey)
 	a.commentsBelow, a.commentsH, a.commentsW = s.CommentsBelow, max(0, s.CommentsHeight), max(0, s.CommentsWidth)
 	a.threeCol, a.threeColLeftW = s.ThreeCol, max(0, s.ThreeColLeftWidth)
@@ -1043,6 +1054,8 @@ func (a *app) current() settings {
 		ModeSpeeds:            a.modeSpeeds(),
 		VolumeStepPercent:     a.volumeStep(),
 		WheelVolumeStepPct:    a.wheelVolumeStep(),
+		SeekStepSec:           seekStepOf(a.seekStepSec),
+		HoldForward:           onOff(a.holdForward == holdSeek, holdForwardSeekID, ""),
 		VolumeBoost:           a.volumeBoost,
 		VolumeMax:             a.volumeMaxPct,
 		SpeedStep:             a.playSpeedStep(),
@@ -1112,6 +1125,7 @@ func (a *app) current() settings {
 		LiveChatHidden:        a.liveChatHidden,
 		TurnToastsOff:         a.turnToastsOff,
 		WorksStepOff:          a.worksStepOff,
+		CommentFind:           a.commentFindPrefs,
 		KeyHintsOff:           a.keyHintsOff,
 		KeyHintKey:            keyHintTriggerIDs[a.keyHintTrigger],
 		CommentsBelow:         a.commentsBelow,
@@ -2302,6 +2316,7 @@ func (a *app) settingsModeSection(s *settingsUI, m appMode, isCurrent, collapsib
 				}
 			})
 			a.dyFilterSettings(s)
+			a.commentFindSettings(s)
 			qualityRow := func(key, title, label, cur string, choices []string, set func(string)) {
 				s.row(title, "所选档位不可用时优先选择较低档位，播放栏显示实际档位", func() {
 					if cur == "" {
@@ -2733,6 +2748,15 @@ func (a *app) settingsWatchBody(s *settingsUI) {
 				a.speedStep = speedSteps[slices.Index(labels, v)]
 			})
 		})
+		s.row("快进 / 快退步进", "每次按快进、快退快捷键跳转的秒数，按住快退时每步同样秒数", func() {
+			step := float64(seekStepOf(a.seekStepSec))
+			ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
+				if ui.Slider(c.Key("seekStep"), &step, 1, maxSeekStep).Step(1).Width(150).Label(tl("快进快退快捷键步进")).Changed() {
+					a.seekStepSec = int(step)
+				}
+				ui.Text(c, tl(fmt.Sprintf("%d 秒", seekStepOf(a.seekStepSec)))).FontSize(13).TextColor(pal.muted).Width(44)
+			})
+		})
 		s.row("长按前进倍速", "按住 → 时的临时倍速", func() {
 			labels := make([]string, len(boostRates))
 			for i, r := range boostRates {
@@ -2742,6 +2766,13 @@ func (a *app) settingsWatchBody(s *settingsUI) {
 			s.seg("boostRate", "长按前进倍速选择", cur, labels, func(v string) {
 				if idx := slices.Index(labels, v); idx >= 0 {
 					a.setBoostRate(boostRates[idx])
+				}
+			})
+		})
+		s.row("长按前进键行为", "按住 → 时临时倍速播放，或像按住 ← 一样按快进步进连续快进；「按住临时倍速播放」快捷键始终可用", func() {
+			s.seg("holdForward", "长按前进键行为选择", holdForwardLabels[a.holdForward], holdForwardLabels[:], func(v string) {
+				if i := slices.Index(holdForwardLabels[:], v); i >= 0 {
+					a.holdForward = holdForward(i)
 				}
 			})
 		})

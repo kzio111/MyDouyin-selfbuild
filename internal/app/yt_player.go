@@ -2365,13 +2365,21 @@ func (a *app) ytDrawer(c *ui.Context, y *ytApp, yp *ytPlayer, width float32) {
 		} else if yp.drawerTab == subPanelTab {
 			yp.drawerTab = ytDrawerTabComments
 		}
+		pick := func(idx int) {
+			yp.drawerTab = idx
+			if idx == ytDrawerTabComments && yp.comments != nil && !yp.comments.loaded && !yp.comments.loading && yp.comments.token != "" {
+				a.ytLoadComments(yp, true)
+			}
+		}
+		ids := make([]int, len(tabs))
+		for i, tb := range tabs {
+			ids[i] = tb.idx
+		}
+		panelTabKeys(a, c, ids, yp.drawerTab, pick)
 		ui.Row(c.Key("yt-drawer-tabs")).Height(42).PaddingX(14).Gap(onOff[float32](hasQueue || a.subPanel.sidebar, 10, 18)).AlignItems(ui.Center).Children(func() {
 			for _, tb := range tabs {
 				if a.biliUnderlineTab(c, "yt-dtab:"+tb.key, tb.label, yp.drawerTab == tb.idx) {
-					yp.drawerTab = tb.idx
-					if tb.idx == ytDrawerTabComments && yp.comments != nil && !yp.comments.loaded && !yp.comments.loading && yp.comments.token != "" {
-						a.ytLoadComments(yp, true)
-					}
+					pick(tb.idx)
 				}
 			}
 		})
@@ -2424,6 +2432,7 @@ func (a *app) ytDrawerVideos(c *ui.Context, y *ytApp, yp *ytPlayer, width float3
 		return
 	}
 	list.KeepOffset = true
+	a.scrollables.addList(list)
 	ui.List(c.Key(key), list, len(items), func(i int) {
 		v := items[i]
 		var cover *ui.Bitmap
@@ -2464,6 +2473,7 @@ func (a *app) ytDrawerChapters(c *ui.Context, yp *ytPlayer, width float32) {
 	chaps := yp.detail.Chapters
 	curSec := int(yp.at().Seconds())
 	yp.chapList.KeepOffset = true
+	a.scrollables.addList(&yp.chapList)
 	ui.List(c.Key("yt-chap-list"), &yp.chapList, len(chaps), func(i int) {
 		ch := chaps[i]
 		nextStart := math.MaxInt
@@ -2488,6 +2498,7 @@ func (a *app) ytDrawerComments(c *ui.Context, y *ytApp, yp *ytPlayer) {
 	}
 	n := len(cf.items)
 	cf.list.KeepOffset = true
+	a.scrollables.addList(&cf.list)
 	ui.List(c.Key("yt-cm-list"), &cf.list, n+1, func(i int) {
 		if i >= n-2 && cf.hasMore && !cf.loading && cf.err == "" && cf.cont != "" {
 			a.ytLoadComments(yp, false)

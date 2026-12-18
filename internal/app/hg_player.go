@@ -3252,6 +3252,28 @@ func (a *app) hgEpisodeDrawer(c *ui.Context, h *hgApp, hp *hgPlayer) {
 			} else if hp.drawerTab == subPanelTab {
 				hp.drawerTab = hgDrawerTabEpisodes
 			}
+			pick := func(idx int) {
+				hp.drawerTab = idx
+				switch idx {
+				case hgDrawerTabInfo:
+					if !hp.relatedLoaded && !hp.relatedLoading {
+						a.hgLoadPlayerRelated(hp)
+					}
+				case hgDrawerTabComments:
+					a.hgEnsureActiveComments(hp)
+				case hgDrawerTabDanmaku:
+					if !hp.dmLoaded && !hp.dmLoading {
+						if ep, ok := hp.currentEpisode(); ok {
+							a.hgLoadDanmaku(hp, ep, 0, "")
+						}
+					}
+				}
+			}
+			ids := make([]int, len(tabs))
+			for i, tb := range tabs {
+				ids[i] = tb.idx
+			}
+			panelTabKeys(a, c, ids, hp.drawerTab, pick)
 			for _, tb := range tabs {
 				on := hp.drawerTab == tb.idx
 				b := ui.ButtonBase(c.Key("hg-dtab:" + tb.key)).Column().Gap(4).AlignItems(ui.Center).FocusRing(false).Label(tl(tb.label))
@@ -3269,21 +3291,7 @@ func (a *app) hgEpisodeDrawer(c *ui.Context, h *hgApp, hp *hgPlayer) {
 					}
 				})
 				if b.Clicked() {
-					hp.drawerTab = tb.idx
-					switch tb.idx {
-					case hgDrawerTabInfo:
-						if !hp.relatedLoaded && !hp.relatedLoading {
-							a.hgLoadPlayerRelated(hp)
-						}
-					case hgDrawerTabComments:
-						a.hgEnsureActiveComments(hp)
-					case hgDrawerTabDanmaku:
-						if !hp.dmLoaded && !hp.dmLoading {
-							if ep, ok := hp.currentEpisode(); ok {
-								a.hgLoadDanmaku(hp, ep, 0, "")
-							}
-						}
-					}
+					pick(tb.idx)
 				}
 			}
 		})
@@ -3496,6 +3504,7 @@ func (a *app) hgDanmakuDrawerBody(c *ui.Context, hp *hgPlayer) {
 
 	canMore := hasEp && hp.dmHasMore && !hp.dmLoading && hp.dmErr == ""
 	loadOnListEnd(&hp.dmList, canMore, more)
+	a.scrollables.addList(&hp.dmList)
 	ui.List(c.Key("hg-dm-list"), &hp.dmList, totalRows, func(row int) {
 		if row == nItems {
 			foot := ui.Row(c.Key("hg-dm-foot")).Padding(10, 14, 18, 14).Justify(ui.Center).AlignItems(ui.Center).Children(func() {
