@@ -42,6 +42,7 @@ type settings struct {
 	FollowLatest          bool          `json:"followLatest,omitempty"` // 关注 sorted 最新, the newest videos first (#227)
 	SearchVideos          bool          `json:"searchVideos,omitempty"` // 抖音 searches 视频 only, not 综合 (#358)
 	SkipLive              bool          `json:"skipLive,omitempty"`
+	LiveStay              bool          `json:"liveStay,omitempty"` // 连播刷到直播间 stays there (#1020); false, as before it was a choice, skips it after 10 s
 	HideDouyinHot         bool          `json:"hideDouyinHot,omitempty"`
 	SkipAds               bool          `json:"skipAds,omitempty"`      // 推荐 skips what Douyin marks an ad, 带货 among them (#183)
 	DouyinFilter          dyFilter      `json:"douyinFilter,omitzero"`  // how far SkipAds goes, and 推荐流过滤与屏蔽 (#908, #909)
@@ -137,6 +138,7 @@ type settings struct {
 	LiveChatHidden        bool          `json:"liveChatHidden,omitempty"`        // Douyin chat opens by default in existing settings (#952)
 	TurnToastsOff         bool          `json:"turnToastsOff,omitempty"`         // 点赞 / 收藏操作提示 off (#976)
 	WorksStepOff          bool          `json:"worksStepOff,omitempty"`          // 打开「TA的作品」时优先切换作者作品 off (#1003)
+	DramaAutoLineOff      bool          `json:"dramaAutoLineOff,omitempty"`      // 影视剧集自动换线路 off (#1064); absent, as in older files, it is on
 	KeyHintsOff           bool          `json:"keyHintsOff,omitempty"`           // 界面快捷键提示浮层 off (#1004)
 	KeyHintKey            string        `json:"keyHintKey,omitempty"`            // its trigger: "?" or "/" alone; both when empty
 	CommentsBelow         bool          `json:"commentsBelow,omitempty"`         // 互动面板位置 下方: every mode's comments and live chat open under the video (#207, #325)
@@ -289,6 +291,7 @@ func (s settings) equal(other settings) bool {
 		s.SearchVideos == other.SearchVideos &&
 		maps.Equal(s.IsolatedSearch, other.IsolatedSearch) &&
 		s.SkipLive == other.SkipLive &&
+		s.LiveStay == other.LiveStay &&
 		s.SkipAds == other.SkipAds &&
 		s.DouyinFilter.equal(other.DouyinFilter) &&
 		s.QuietLikes == other.QuietLikes &&
@@ -384,6 +387,7 @@ func (s settings) equal(other settings) bool {
 		s.LiveChatHidden == other.LiveChatHidden &&
 		s.TurnToastsOff == other.TurnToastsOff &&
 		s.WorksStepOff == other.WorksStepOff &&
+		s.DramaAutoLineOff == other.DramaAutoLineOff &&
 		s.CommentFind.normal() == other.CommentFind.normal() &&
 		s.KeyHintsOff == other.KeyHintsOff &&
 		s.KeyHintKey == other.KeyHintKey &&
@@ -691,6 +695,7 @@ func (a *app) loadSettings(file string) {
 	a.isolatedSearch = maps.Clone(s.IsolatedSearch)
 	a.dmOffBy = negated(s.DanmakuByMode)
 	a.setSkipLive(s.SkipLive)
+	a.liveStay = s.LiveStay
 	a.dyf.rules = s.DouyinFilter.normalized()
 	a.setSkipAds(s.SkipAds)
 	a.quietLikes = s.QuietLikes
@@ -866,6 +871,7 @@ func (a *app) loadSettings(file string) {
 	a.setLiveChatHidden(s.LiveChatHidden)
 	a.turnToastsOff = s.TurnToastsOff
 	a.worksStepOff = s.WorksStepOff
+	a.dramaAutoLineOff = s.DramaAutoLineOff
 	a.commentFindPrefs = s.CommentFind
 	a.keyHintsOff, a.keyHintTrigger = s.KeyHintsOff, parseKeyHintTrigger(s.KeyHintKey)
 	a.commentsBelow, a.commentsH, a.commentsW = s.CommentsBelow, max(0, s.CommentsHeight), max(0, s.CommentsWidth)
@@ -1026,6 +1032,7 @@ func (a *app) current() settings {
 		SearchVideos:          a.searchVideos,
 		IsolatedSearch:        maps.Clone(a.isolatedSearch),
 		SkipLive:              a.skipLive,
+		LiveStay:              a.liveStay,
 		SkipAds:               a.skipAds,
 		DouyinFilter:          a.dyf.rules,
 		QuietLikes:            a.quietLikes,
@@ -1125,6 +1132,7 @@ func (a *app) current() settings {
 		LiveChatHidden:        a.liveChatHidden,
 		TurnToastsOff:         a.turnToastsOff,
 		WorksStepOff:          a.worksStepOff,
+		DramaAutoLineOff:      a.dramaAutoLineOff,
 		CommentFind:           a.commentFindPrefs,
 		KeyHintsOff:           a.keyHintsOff,
 		KeyHintKey:            keyHintTriggerIDs[a.keyHintTrigger],
@@ -2309,6 +2317,11 @@ func (a *app) settingsModeSection(s *settingsUI, m appMode, isCurrent, collapsib
 					a.setSkipLive(on)
 				}
 			})
+			s.row("连播刷到直播间", "未跳过直播间时，推荐与关注流开启连播刷到直播间后怎么做", func() {
+				s.seg("liveStay", "连播刷到直播间选择", liveStayLabels[a.liveStay], []string{liveStayLabels[false], liveStayLabels[true]}, func(v string) {
+					a.liveStay = v == liveStayLabels[true]
+				})
+			})
 			s.row("跳过广告带货", "推荐流自动跳过广告与带货推广", func() {
 				on := a.skipAds
 				if ui.Switch(c.Key("skipAds"), &on).Label(tl("跳过广告带货开关")).Changed() {
@@ -2713,6 +2726,12 @@ func (a *app) settingsWatchBody(s *settingsUI) {
 				ui.Text(c, tl("B 站")).FontSize(13).TextColor(pal.muted)
 				ui.Switch(c.Key("biliAutoNext"), &a.biliAutoNext).Label(tl("B 站连播开关"))
 			})
+		})
+		s.row("影视剧集自动换线路", "动片等影视插件、人人视频与 MyTV 点播：当前线路解析失败、播放出错，或播放 5 秒仍无画面时，自动按顺序换到下一条线路，每条只试一次；暂停时不计时，手动选线路或选集后重新开始。关闭后线路不通时停在原线路，由你手动切换", func() {
+			on := a.dramaAutoLine()
+			if ui.Switch(c.Key("dramaAutoLine"), &on).Label(tl("影视剧集自动换线路开关")).Changed() {
+				a.dramaAutoLineOff = !on
+			}
 		})
 		s.row("音量均衡", "自动平衡不同视频和直播间的响度差异", func() {
 			on := a.loudnessNorm
