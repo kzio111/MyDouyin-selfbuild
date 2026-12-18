@@ -58,17 +58,29 @@ jobs:
           git config user.email "selfbuild@users.noreply.github.com"
           git fetch --no-tags "$UPSTREAM" "$UPSTREAM_BRANCH"
           git config merge.ours.driver true
-          if ! git merge --no-edit FETCH_HEAD; then
-            # Upstream edits its own workflows, which this fork deleted. Keep them deleted so the
-            # merge can finish; fail only if a file outside .github/workflows is still unmerged.
+          git merge --no-edit FETCH_HEAD || true
+          # Upstream edits its own workflows, which this fork deleted: keep them deleted.
+          drop_workflow_conflicts() {
             for f in $(git diff --name-only --diff-filter=U | grep '^\.github/workflows/' || true); do
               git rm -f --quiet -- "$f" || true
             done
-            if [ -n "$(git diff --name-only --diff-filter=U)" ]; then
-              echo "::error::unresolved merge conflicts:"
-              git diff --name-only --diff-filter=U
-              exit 1
-            fi
+          }
+          drop_workflow_conflicts
+          if [ -n "$(git diff --name-only --diff-filter=U)" ]; then
+            # Any other conflict: redo the merge in favour of this fork (-X ours) so an upstream
+            # refactor cannot take the whole build down. tools/apply-hevc-patch.sh re-applies the
+            # patches we depend on.
+            git merge --abort || true
+            echo "::warning::merge conflicts with upstream; retrying the merge with -X ours"
+            git merge --no-edit -X ours FETCH_HEAD || true
+            drop_workflow_conflicts
+          fi
+          if [ -n "$(git diff --name-only --diff-filter=U)" ]; then
+            echo "::error::unresolved merge conflicts:"
+            git diff --name-only --diff-filter=U
+            exit 1
+          fi
+          if [ -f .git/MERGE_HEAD ]; then
             git commit --no-edit
           fi
           bash tools/apply-hevc-patch.sh
@@ -86,18 +98,6 @@ jobs:
             git add -A
             git commit -m "sync upstream $(echo ${{ steps.detect.outputs.sha }} | cut -c1-12) + local patches" || true
           fi
-          # Another run or a local push may have moved main while we were merging;
-          # rebase our commit onto the current tip and retry before giving up.
-          pushed=0
-          for attempt in 1 2 3; do
-            if git push; then pushed=1; break; fi
-            git fetch origin "$UPSTREAM_BRANCH"
-            git rebase FETCH_HEAD || { git rebase --abort; break; }
-          done
-          if [ "$pushed" != 1 ]; then
-            echo "::warning::could not push the merge commit; building from the merged tree anyway"
-          fi
-
       - name: Skip when nothing changed
         if: steps.detect.outputs.changed != 'true' && !inputs.force
         run: echo "no upstream change; nothing to build"
@@ -246,6 +246,22 @@ jobs:
             gh release delete "$old" --yes --cleanup-tag || true
           done
 
+      - name: Push merged commit to main
+        if: steps.detect.outputs.changed == 'true' || inputs.force
+        run: |
+          set -euo pipefail
+          # main is only advanced after the build and release succeeded, so a failed build or a
+          # broken upstream merge never replaces the last good commit; the next scheduled run
+          # retries because main still does not contain the new upstream SHA.
+          pushed=0
+          for attempt in 1 2 3; do
+            if git push; then pushed=1; break; fi
+            git fetch origin "$UPSTREAM_BRANCH"
+            git rebase FETCH_HEAD || { git rebase --abort; break; }
+          done
+          if [ "$pushed" != 1 ]; then
+            echo "::warning::could not push the merge commit; main keeps its last green state"
+          fi
       - name: Prune old workflow runs
         if: always()
         env:
