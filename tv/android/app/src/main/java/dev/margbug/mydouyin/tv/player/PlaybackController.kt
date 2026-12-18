@@ -154,6 +154,21 @@ class PlaybackController(
         private set
     val videoAspect: Float get() = measuredAspect ?: placeholderAspect
     internal var manualLandscape by mutableStateOf<Boolean?>(null)
+    /** 锁定横屏 (#1021): a turn to landscape by hand outlives the swipe to the next video, until 竖屏 or the player closes. */
+    internal var landscapeLocked by mutableStateOf(false)
+        private set
+
+    /** Turns the touch player by hand; leaving landscape also lifts [landscapeLocked]. */
+    internal fun turnLandscape(on: Boolean) {
+        manualLandscape = on
+        if (!on) landscapeLocked = false
+    }
+
+    /** Holds landscape across videos, or lets the next one choose again. */
+    internal fun lockLandscape(on: Boolean) {
+        landscapeLocked = on
+        if (on) manualLandscape = true
+    }
     var cues: CueTrack? by mutableStateOf(null)
         private set
     var subtitleId: String? by mutableStateOf(null)
@@ -162,6 +177,9 @@ class PlaybackController(
     val danmaku = DanmakuScheduler()
     /** The live room's newest chat lines (at most [MAX_LIVE_CHAT]) for the phone player's 弹幕 tab. */
     var liveChatItems by mutableStateOf<List<DanmakuItem>>(emptyList())
+        private set
+    /** The VOD danmaku fetched so far, for the short feed's 弹幕 tab (#1019). */
+    var vodDanmaku by mutableStateOf(VodDanmaku())
         private set
     /** Texts of live comments sent here, whose echo from the room is left out once (#864). */
     private val liveEchoes = ArrayDeque<String>()
@@ -245,6 +263,7 @@ class PlaybackController(
         closeLive()
         closeCoreSession()
         danmaku.clear()
+        vodDanmaku = VodDanmaku()
         liveChatItems = emptyList()
         liveEchoes.clear()
         loadedSegments.clear()
@@ -258,7 +277,7 @@ class PlaybackController(
         resetLiveRecovery()
         placeholderAspect = targetCard?.let { expectedAspectFor(it) } ?: videoAspect
         // A queued card can repeat the same video ID. Restore orientation before it resolves.
-        if (targetCard != null && session?.isDouyinShortVideo == true) manualLandscape = null
+        if (targetCard != null && session?.isDouyinShortVideo == true && !landscapeLocked) manualLandscape = null
         measuredAspect = null
         player?.let { p ->
             p.playWhenReady = false
@@ -291,6 +310,7 @@ class PlaybackController(
         firstFrameJob = null
         closeLive()
         danmaku.clear()
+        vodDanmaku = VodDanmaku()
         loadedSegments.clear()
         switching = true
         preserveSeriesFrame = true
@@ -361,7 +381,7 @@ class PlaybackController(
             boosted = false
         }
         val sameHongguoDrama = sameItem && session.source == Mode.HONGGUO
-        if (!sameEpisode && !sameHongguoDrama) manualLandscape = null
+        if (!sameEpisode && !sameHongguoDrama && !landscapeLocked) manualLandscape = null
         measuredAspect = null
         this.session = session.keepingWatchedFrom(previous)
         this.request = request
@@ -400,6 +420,7 @@ class PlaybackController(
         session = null
         measuredAspect = null
         manualLandscape = null
+        landscapeLocked = false
         request = null
         origin = null
         switching = false
@@ -413,6 +434,7 @@ class PlaybackController(
         error = null
         cues = null
         danmaku.clear()
+        vodDanmaku = VodDanmaku()
         liveChatItems = emptyList()
         liveEchoes.clear()
         speedOverride = null
@@ -881,6 +903,7 @@ class PlaybackController(
 
     private fun loadOverlays(s: PlaySession) {
         danmaku.clear()
+        vodDanmaku = VodDanmaku()
         liveChatItems = emptyList()
         liveEchoes.clear()
         loadedSegments.clear()
@@ -908,12 +931,19 @@ class PlaybackController(
         val seg = (positionMs / SEGMENT_MS).toInt()
         for (i in seg..seg + 1) {
             if (!loadedSegments.add(i)) continue
+            vodDanmaku = vodDanmaku.of(s.sessionId).let { it.copy(pending = it.pending + i) }
             scope.launch {
-                val items = runCatching { client()?.danmaku(s.danmaku.endpoint, i) }.getOrNull() ?: run {
+                val items = runCatching { client()?.danmaku(s.danmaku.endpoint, i) }.getOrNull()
+                val current = vodDanmaku.takeIf { it.sessionId == s.sessionId }
+                if (current != null) vodDanmaku = current.copy(pending = current.pending - i)
+                if (items == null) {
                     loadedSegments.remove(i)
                     return@launch
                 }
-                if (session?.sessionId == s.sessionId) danmaku.add(items)
+                if (session?.sessionId == s.sessionId) {
+                    danmaku.add(items)
+                    vodDanmaku = vodDanmaku.of(s.sessionId).copy(items = danmaku.loaded())
+                }
             }
         }
     }
