@@ -229,7 +229,7 @@ type page struct {
 	idx          int
 	fetching     bool
 	emptyBatches int  // consecutive upstream batches emptied by what the page skips
-	skipRun      int  // videos skipped in a row, across batches: dyMaxSkipRun of them stop auto-fetching (#908)
+	skipRun      int  // videos skipped in a row, across batches: 连续过滤暂停上限 of them stop auto-fetching (#908, #1006)
 	gen          int  // counts refreshes: a page fetched before one is dropped
 	done         bool // next returned its last page
 	msg          string
@@ -238,9 +238,13 @@ type page struct {
 	authorID     string     // an author's works, where is_top is meaningful
 	replays      bool       // this creator's 直播回放 grid
 	worksFeed    *sheetFeed // TA的作品 feed backing this page, for bidirectional newer-works paging (#567)
+	worksDetour  bool       // stepped into from the page under it while TA的作品 showed: off that tab, a step goes back to it (#1003)
 	covers       coverShape // the shape of the covers Douyin serves this list, which its cards take
 
 	restart func() dy.Pager[dy.Video] // a root's list from the top, as refresh takes it; nil goes on with next
+	// loadedAt is when the list's first batch came since it was last
+	// emptied: shown again listStaleAfter later, it loads anew (#1010).
+	loadedAt time.Time
 
 	// A video played from 引力场 plays over its source's list, which fetches
 	// for both (playFromOrbit); fromGen is the source's gen then: refreshed
@@ -374,6 +378,7 @@ type app struct {
 	preload             nextVideo
 	prewarm             connPrewarm
 	lastNav             time.Time
+	liveSkip            liveSkip  // 连播's wait over a live room in a short-video feed (#995)
 	slide               *slide    // the step to the video shown, sliding in over the last, or nil
 	slides              int       // steps so far, each slide's own
 	swipeAt             time.Time // the last trackpad scroll of the swipe on the stage
@@ -392,6 +397,7 @@ type app struct {
 	liveChatHidden      bool // Douyin room preference, independent of clear and theater modes
 
 	searchBox      ui.Handle
+	portableSwitch portableSwitch
 	toast          string     // a message to show once
 	indicator      indicator  // the speed or volume a key set, in the stage's middle (#26)
 	me             dy.User    // the account logged in, once known
@@ -489,6 +495,7 @@ type app struct {
 	pluginSpeeds   map[string]float64 // per-plugin speeds keyed by plugin ID
 	speedStep      float64            // 调速步进, one of speedSteps; 0 for the default
 	volumeStepPct  int                // 音量步进 in percent; 0 defaults to 10
+	wheelStepPct   int                // 滚轮音量步进 in percent (#1000), apart from the keys'; 0 defaults to 10
 	volumeBoost    bool               // 超 100% 音量增益: the volume goes up to volumeMaxPct (#922)
 	volumeMaxPct   int                // that ceiling, one of volumeMaxSteps
 	keys           keyBindings        // every action's keys (shortcuts.go); zero for the defaults
@@ -543,6 +550,13 @@ type app struct {
 	revealOnSwitch  bool // 切换视频时显示文案: in 沉浸播放 a switch shows the caption and bar until they idle out again (#765)
 	keepIdleCaption bool // 空闲时保留标题: in 沉浸播放 keep a single unshaded author + title line after controls hide (#795)
 	turnToastsOff   bool // 点赞 / 收藏操作提示 off: a like or a save turns its icon without the toast saying so (#976)
+	worksStepOff    bool // 打开「TA的作品」时优先切换作者作品 off: the wheel and keys step the feed until 正在播放 locates the video (#1003)
+
+	// 界面快捷键提示浮层 (#1004): off, ? only opens 设置 → 快捷键; the keys that
+	// show the hints, and one held.
+	keyHintsOff    bool
+	keyHintTrigger keyHintTrigger
+	keyHint        keyHint
 
 	// 临时单视频静音 (#980): the short videos muted for themselves, and
 	// whether the players have the sound of one now.
@@ -714,7 +728,8 @@ type app struct {
 	friendsToShare func() ([]dy.Sharee, error)
 	prepareShare   func(v dy.Video) error
 	sendShare      func(v dy.Video, u dy.Sharee) error
-	outbox         dyOutbox // shares and direct messages, sent in turn (#950)
+	outbox         dyOutbox      // shares and direct messages, sent in turn (#950)
+	cmShare        *commentShare // the panel a comment's 分享 opened, nil when closed (#1016)
 
 	markNotInterested func(id string) error
 	setRecommended    func(id string, on bool) error
@@ -2000,33 +2015,6 @@ func shareKey(v dy.Video, u dy.Sharee) string {
 	return id + "|" + u.ID
 }
 
-// shareTo sends v to u in a direct message, the panel's button showing how
-// it goes; one that fails can be tried again, and says why. It goes in the
-// background behind the other sends (#950): the panel can close, the video
-// go on.
-func (a *app) shareTo(v dy.Video, u dy.Sharee) {
-	if a.sendShare == nil {
-		return
-	}
-	if a.shared == nil {
-		a.shared = map[string]string{}
-	}
-	key := shareKey(v, u)
-	a.shared[key] = "sending"
-	send := a.sendShare
-	a.outbox.add(func() {
-		err := send(v, u)
-		a.post(func() {
-			if err != nil {
-				delete(a.shared, key)
-				a.toast = "没分享给" + u.Name + "：" + err.Error()
-				return
-			}
-			a.shared[key] = "done"
-		})
-	})
-}
-
 // seekRunsOut reports whether a seek from at to target, while a video dur long
 // plays, runs into its last second. It ends the video, as playing on to the
 // end does, rather than landing there: Media Foundation may never confirm a
@@ -2884,7 +2872,6 @@ type sheetFeed struct {
 	prevMsg        string
 	prevWaitLayout bool // skip reading stale Visible() for one frame after ScrollTo or prepend
 	justJumped     bool // jumpWorks just landed; recenter once if viewport still hits row 0
-	prevAutoBatch  int  // consecutive top-edge auto-loads without leaving rows 0..1
 	stepUp         bool // pending player Up step waiting for newer works to prepend
 	stepUpPage     *page
 	stepUpFrom     string
@@ -3644,6 +3631,10 @@ func (a *app) escape() {
 		a.upd.dialogOpen = false
 		return
 	}
+	if a.cmShare != nil {
+		a.cmShare = nil
+		return
+	}
 	if a.settingsOpen {
 		a.settingsOpen = false
 		return
@@ -4126,6 +4117,9 @@ func (a *app) more(p *page) {
 				return
 			}
 			p.msg, p.done, p.verified, p.verifyHold = "", len(vs) == 0, false, false
+			if p.loadedAt.IsZero() {
+				p.loadedAt = a.clockNow()
+			}
 			prevLen := len(p.list)
 			existing := make(map[string]bool, len(p.list))
 			for _, s := range p.list {
@@ -4191,8 +4185,13 @@ func (a *app) more(p *page) {
 				c = a.cur()
 			}
 			if added == 0 && !p.done && a.filters(p) && p.emptyBatches < maxEmptySkipBatches {
-				p.emptyBatches++
-				if p.skipRun >= dyMaxSkipRun {
+				// Batches the rules emptied count toward 连续过滤暂停上限 alone,
+				// by the videos they left out, so that a pause of 100 is not cut
+				// short by the batches of the rest (#1006).
+				if !ruled {
+					p.emptyBatches++
+				}
+				if p.skipRun >= a.dyf.rules.skipCap() {
 					p.emptyBatches = maxEmptySkipBatches
 				}
 				if p.emptyBatches == maxEmptySkipBatches {
@@ -4290,11 +4289,13 @@ func (a *app) hold(s *slot) {
 	a.held = s
 	s.pause()
 	s.clock.stop(a.clockNow())
+	s.rewindAlbum(a.clockNow())
 }
 
 // open preserves the current video while browsing a child page.
 func (a *app) open(p *page) {
 	a.mentionSeq++
+	a.keepLiveRoom() // gone to the room's author, a search, …: back, it stays
 	old := a.cur()
 	if old.dmShares && p.dmShares {
 		a.pages[len(a.pages)-1] = p
@@ -4461,6 +4462,9 @@ func (a *app) root(r *page) {
 	}
 	delete(a.stacks, r)
 	a.pages, a.sheet, a.paused = pages, nil, pages[len(pages)-1].paused
+	if switched && len(pages) == 1 {
+		a.refreshStale(r)
+	}
 	if switched && a.mode == modeDouyin && pages[len(pages)-1].plays() {
 		a.resetModeSpeedToDefault(modeDouyin)
 	}
@@ -4489,6 +4493,36 @@ func (a *app) refresh(p *page) {
 	a.fill()
 }
 
+// listStaleAfter is how long a list of covers is kept: shown again later, it
+// loads anew, so that 直播 drops rooms that ended long ago and 精选 and
+// 关注 show what is new (#1010).
+const listStaleAfter = 20 * time.Minute
+
+// refreshStale empties p, for it to load anew, where it shows its covers
+// and was loaded listStaleAfter ago or more; a page playing a video, as
+// 推荐 always does, is left as it is.
+func (a *app) refreshStale(p *page) {
+	if p == nil || !p.grid || p.playing || p.restart == nil || p.loadedAt.IsZero() ||
+		a.clockNow().Sub(p.loadedAt) < listStaleAfter {
+		return
+	}
+	a.empty(p)
+}
+
+// refreshKey is F5 and ⌘R (Ctrl+R) in 抖音 (#1010): the list showing loads
+// anew, as its 刷新 button does; over a video played from covers it does
+// nothing, as the video plays on.
+func (a *app) refreshKey() {
+	if len(a.pages) == 0 {
+		return
+	}
+	p := a.cur()
+	if p.restart == nil && p != a.feed && p != a.ttFeed || p.grid && p.playing {
+		return
+	}
+	a.refresh(p)
+}
+
 // empty drops p's list, which loads anew once p shows.
 func (a *app) empty(p *page) {
 	p.gen++
@@ -4498,6 +4532,7 @@ func (a *app) empty(p *page) {
 	p.verified = false
 	p.emptyBatches = 0
 	p.skipRun = 0
+	p.loadedAt = time.Time{}
 	for _, s := range p.list {
 		a.release(s)
 	}
@@ -5264,6 +5299,7 @@ func (a *app) release(s *slot) {
 	}
 	s.players = players{}
 	s.clock.stop(a.clockNow())
+	s.rewindAlbum(a.clockNow())
 	if a.clip != nil && a.clip.s == s {
 		a.closeClip()
 	}
@@ -5428,6 +5464,9 @@ func (a *app) stepVideo(p *page, d int, now time.Time) {
 	if a.stepLocatedWorks(p, d, now) {
 		return
 	}
+	if p.worksDetour && p == a.cur() && (a.sheet == nil || a.sheet.tab != sheetTabAuthor) {
+		p = a.leaveWorksDetour()
+	}
 	i := p.idx + d
 	if p.plays() && i >= 0 && i < len(p.list) {
 		a.moveVideo(p, i, d, now)
@@ -5443,25 +5482,47 @@ func (a *app) stepVideo(p *page, d int, now time.Time) {
 	}
 }
 
-// stepLocatedWorks continues up/down player navigation along TA的作品 after
-// 正在播放 locates the current video there (#499, #567). Returns true when
+// leaveWorksDetour goes back from the works pages stepped into while
+// TA的作品 showed to the page under them, at the video it was left on, the
+// panel beside it as it is now, and returns that page (#1003).
+func (a *app) leaveWorksDetour() *page {
+	sh := a.sheet
+	for len(a.pages) > 1 && a.cur().worksDetour {
+		a.back()
+	}
+	if p := a.cur(); sh != nil && p.plays() && p.idx >= 0 && p.idx < len(p.list) {
+		a.followSheet(p.list[p.idx], sh)
+	}
+	return a.cur()
+}
+
+// stepLocatedWorks steps up/down along TA的作品 while it shows: after
+// 正在播放 locates the current video there (#499, #567), or right away
+// unless 打开「TA的作品」时优先切换作者作品 is off (#1003). Returns true when
 // TA的作品 handled (or bounded) the step so the underlying feed does not advance.
 func (a *app) stepLocatedWorks(p *page, d int, now time.Time) bool {
 	sh := a.sheet
-	if d == 0 || sh == nil || sh.tab != sheetTabAuthor || sh.author == nil || !sh.author.located || !p.plays() {
+	if d == 0 || sh == nil || sh.tab != sheetTabAuthor || sh.author == nil || !p.plays() {
 		return false
 	}
 	f := sh.author
-	if p == f.page {
+	first := !a.worksStepOff
+	if p == f.page || !f.located && !first {
 		return false
 	}
 	vs, busy, done, _ := f.videos()
 	curIdx := workIndex(vs, sh.v.ID)
-	if curIdx < 0 {
+	target := curIdx + d
+	switch {
+	case curIdx >= 0:
+	case !first:
 		f.located = false
 		return false
+	case len(vs) == 0:
+		return busy // the works on their way: the feed waits for them
+	default:
+		target = worksEntry(vs, sh.v, d, f.order.hot())
 	}
-	target := curIdx + d
 	if target < 0 {
 		if f.canLoadNewer() {
 			f.stepUp, f.stepUpPage, f.stepUpFrom = true, p, sh.v.ID
@@ -5486,13 +5547,14 @@ func (a *app) stepLocatedWorks(p *page, d int, now time.Time) bool {
 		f.next = next
 	}
 	wp := &page{
-		title:     "@" + sh.v.Author,
-		authorID:  sh.v.AuthorID,
-		worksFeed: f,
-		idx:       target,
-		next:      next,
-		done:      f.done || next == nil,
-		fetching:  f.busy,
+		title:       "@" + sh.v.Author,
+		authorID:    sh.v.AuthorID,
+		worksFeed:   f,
+		worksDetour: !f.located, // 正在播放 pressed, the works play on with the panel closed (#567)
+		idx:         target,
+		next:        next,
+		done:        f.done || next == nil,
+		fetching:    f.busy,
 	}
 	if q := f.page; q != nil {
 		wp.next, wp.done, wp.fetching = q.next, q.done || q.next == nil, q.fetching
@@ -5515,6 +5577,29 @@ func (a *app) stepLocatedWorks(p *page, d int, now time.Time) bool {
 	a.followSheet(wp.list[target], sh)
 	syncWorksScroll(f, target)
 	return true
+}
+
+// worksEntry is where a step d goes in the author's works vs from v, a
+// video of theirs not among them: the next older work (d > 0) or the next
+// newer one (d < 0) by publish time, as the works list newest first; the
+// first work where that tells nothing, a list ordered 最热 or no time.
+func worksEntry(vs []dy.Video, v dy.Video, d int, hot bool) int {
+	if !hot && !v.Created.IsZero() {
+		entry := -1
+		for i, w := range vs {
+			switch {
+			case w.Pinned || w.Created.IsZero():
+			case d > 0 && w.Created.Before(v.Created):
+				return i
+			case d < 0 && w.Created.After(v.Created):
+				entry = i
+			}
+		}
+		if entry >= 0 {
+			return entry
+		}
+	}
+	return 0
 }
 
 func syncWorksScroll(f *sheetFeed, idx int) {
@@ -5764,8 +5849,9 @@ func (a *app) followVideo() {
 		if s.vp == nil || s.albumOpen() {
 			return
 		}
-		at := s.at()
-		if s.v.Live == nil && a.watch(s, at) {
+		if s.v.Live != nil {
+			a.tickLiveSkip(p, s, a.clockNow())
+		} else if a.watch(s, s.at()) {
 			a.advanceAfterFrame(p, s)
 		}
 	}

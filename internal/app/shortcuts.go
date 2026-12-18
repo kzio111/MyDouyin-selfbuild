@@ -342,6 +342,7 @@ var (
 	pinKeyName        = onOff(runtime.GOOS == "darwin", "⌘⇧T", "Ctrl + Shift + T")
 	seeThroughKeyName = onOff(runtime.GOOS == "darwin", "⌘⇧[ / ⌘⇧]", "Ctrl + Shift + [ / ]")
 	zoomKeyName       = onOff(runtime.GOOS == "darwin", "⌘= / ⌘- / ⌘0", "Ctrl + = / - / 0")
+	refreshKeyName    = onOff(runtime.GOOS == "darwin", "F5 / ⌘R", "F5 / Ctrl + R")
 )
 
 // keyGroups are 快捷键's lists: the keys that cannot be bound, then the
@@ -361,7 +362,7 @@ var keyGroups = []struct {
 		{seeThroughKeyName, "置顶窗口和小窗更不透明 / 更透明（会先置顶）"},
 		{zoomKeyName, "放大 / 缩小 / 还原界面"},
 	}, []keyActionID{actCycleMode, actFocusSearch, actSplit, actAppMute, actBoss, actStealth, actGlobalPlay, actGlobalMute}},
-	{"抖音 / TikTok", nil, []keyActionID{actLike, actComments, actCommentFind, actCollect, actAuthor, actFollow, actLater, actDownload, actAutoNext, actDanmaku, actVideoMute, actNotInterested, actRecommend}},
+	{"抖音 / TikTok", []fixedKey{{refreshKeyName, "刷新推荐、精选、关注、直播等当前列表"}}, []keyActionID{actLike, actComments, actCommentFind, actCollect, actAuthor, actFollow, actLater, actDownload, actAutoNext, actDanmaku, actVideoMute, actNotInterested, actRecommend}},
 	{"本地视频", nil, []keyActionID{actLocalCategory, actLocalTrash}},
 	{"红果短剧", nil, []keyActionID{actHGComments, actHGNextDrama, actHGFavorite, actHGEpisodes, actHGSeason, actHGDownload}},
 	{"哔哩哔哩", []fixedKey{{"F5", "刷新首页、动态等当前列表或搜索结果"}}, []keyActionID{
@@ -370,6 +371,7 @@ var keyGroups = []struct {
 		actBiliDanmaku, actBiliMute, actBiliLater, actBiliFollow,
 		actBiliPrev, actBiliNext, actBiliAutoNext, actBiliBack,
 	}},
+	{"YouTube", []fixedKey{{refreshKeyName, "刷新首页、订阅、直播等当前列表或搜索结果"}}, nil},
 	{"番茄小说阅读", nil, []keyActionID{actFQPrevChapter, actFQNextChapter, actFQPrevPage, actFQNextPage, actFQTOC, actFQBookmark, actFQTTSToggle, actFQFind, actFQComments, actFQParaBubbles}},
 	{"聚合直播", []fixedKey{
 		{"1 / 2 / 3 / 4", "独听对应画面（其他画面静音，再按恢复）"},
@@ -718,6 +720,88 @@ func (a *app) resetKeys() {
 	a.setKeyBindings(defaultBindings)
 	a.keyRec = nil
 	a.toast = "已恢复默认快捷键"
+}
+
+// keyPreset is a 「WASD 与方向键方案」 of 快捷键 (#1005): the keys of
+// presetActs, set at once.
+type keyPreset uint8
+
+const (
+	presetMerged keyPreset = iota // the defaults: WASD and the arrows alike step and seek
+	presetSplit                   // WASD step and seek, the arrows turn the volume and the speed
+	presetCustom                  // neither, as after one of their keys changed alone
+)
+
+var keyPresetLabels = [...]string{presetMerged: "默认（合并）", presetSplit: "分离", presetCustom: "自定义"}
+
+// presetActs are the actions a keyPreset binds.
+var presetActs = [...]keyActionID{actPrev, actNext, actSeekBack, actSeekForward, actVolumeUp, actVolumeDown, actSpeedDown, actSpeedUp}
+
+// splitLeads are presetSplit's WASD and arrows, one to an action.
+var splitLeads = map[keyActionID]ui.Key{
+	actPrev: ui.KeyW, actNext: ui.KeyS, actSeekBack: ui.KeyA, actSeekForward: ui.KeyD,
+	actVolumeUp: ui.KeyUp, actVolumeDown: ui.KeyDown, actSpeedDown: ui.KeyLeft, actSpeedUp: ui.KeyRight,
+}
+
+// presetKeys is the keys p binds each of presetActs to. presetSplit keeps
+// the defaults that are neither WASD nor an arrow, as Shift + = and [ ].
+func presetKeys(p keyPreset) map[keyActionID][]keyCombo {
+	lead := func(k keyCombo) bool {
+		for _, l := range splitLeads {
+			if k == (keyCombo{0, l}) {
+				return true
+			}
+		}
+		return false
+	}
+	out := map[keyActionID][]keyCombo{}
+	for _, id := range presetActs {
+		defaults := keyActions[id].keys
+		if p != presetSplit {
+			out[id] = defaults
+			continue
+		}
+		keys := []keyCombo{{0, splitLeads[id]}}
+		for _, k := range defaults {
+			if !lead(k) {
+				keys = append(keys, k)
+			}
+		}
+		out[id] = keys
+	}
+	return out
+}
+
+// keyPreset is the preset presetActs' keys are, presetCustom for neither.
+func (a *app) keyPreset() keyPreset {
+	for _, p := range []keyPreset{presetMerged, presetSplit} {
+		keys := presetKeys(p)
+		if !slices.ContainsFunc(presetActs[:], func(id keyActionID) bool { return !slices.Equal(a.bound(id).combos, keys[id]) }) {
+			return p
+		}
+	}
+	return presetCustom
+}
+
+// applyKeyPreset binds presetActs to p's keys, which every other action
+// they would clash with yields. The keys save as any bound in 快捷键 do,
+// each still free to change.
+func (a *app) applyKeyPreset(p keyPreset) {
+	b := a.snapshotBindings()
+	keys := presetKeys(p)
+	for _, id := range presetActs {
+		b[id] = bind(keys[id])
+	}
+	for _, id := range presetActs {
+		for _, k := range keys[id] {
+			for _, other := range keyOwners(&b, id, actNone, k) {
+				b[other] = bind(slices.DeleteFunc(slices.Clone(b[other].combos), func(c keyCombo) bool { return c == k }))
+			}
+		}
+	}
+	a.setKeyBindings(b)
+	a.keyRec = nil
+	a.toast = onOff(p == presetSplit, "已切换为分离方案：WASD 管播放，方向键管音量与倍速", "已切换为默认方案：WASD 与方向键同为切换与快退 / 快进")
 }
 
 func (a *app) searchKeys(c *ui.Context, textFocused bool) {
@@ -1089,8 +1173,8 @@ func (a *app) playerKeys(c *ui.Context, blocked, pip bool) {
 	default:
 		return
 	}
-	if !pip {
-		c.OnShortcut(ui.Shift, ui.KeySlash, func() { a.openSettings(settingsKeys) })
+	if !pip && !slices.Contains(a.keyHintTriggers(), questionKey) { // else keyHintKeys takes it (#1004)
+		c.OnShortcut(questionKey.mods, questionKey.key, func() { a.openSettings(settingsKeys) })
 	}
 	if s != nil && len(s.photos()) > 1 { // the seek keys go through a 图文 post's pictures
 		for id, d := range map[keyActionID]int{actSeekBack: -1, actSeekForward: 1} {
@@ -1269,12 +1353,20 @@ func (a *app) resetSpeed() {
 
 const maxVolumeStep = 25
 
-func (a *app) volumeStep() int {
-	if a.volumeStepPct == 0 {
+// volumeStepOf is a saved 音量步进 in percent within 1–25; 0 is the default 10.
+func volumeStepOf(pct int) int {
+	if pct == 0 {
 		return 10
 	}
-	return min(maxVolumeStep, max(1, a.volumeStepPct))
+	return min(maxVolumeStep, max(1, pct))
 }
+
+// volumeStep is how far the volume keys turn the sound.
+func (a *app) volumeStep() int { return volumeStepOf(a.volumeStepPct) }
+
+// wheelVolumeStep is how far a notch of the wheel turns the sound (#1000),
+// apart from the keys' step.
+func (a *app) wheelVolumeStep() int { return volumeStepOf(a.wheelStepPct) }
 
 func (a *app) volumeKeyDelta() float64 { return float64(a.volumeStep()) / 100 }
 

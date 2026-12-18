@@ -284,6 +284,7 @@ internal fun shortStageLayout(
 
 internal const val SHORT_STAGE_COVER_TAG = "short_stage_cover"
 internal const val SHORT_SLIDE_NEIGHBOR_TAG = "short_slide_neighbor"
+internal const val DANMAKU_LAYER_TAG = "danmaku_layer"
 internal const val SEAMLESS_LOADING_PILL_DELAY_MS = 350L
 
 internal enum class ShortStageOverlay {
@@ -372,7 +373,7 @@ fun DanmakuLayer(
     val opacity = settings.danmakuOpacity
     // Each bullet is laid out once while it is on screen; frames only move it.
     val layouts = remember(baseSp, opacity, LocalDensity.current) { HashMap<Bullet, TextLayoutResult>() }
-    Canvas(modifier.fillMaxWidth().fillMaxHeight(settings.danmakuArea).clipToBounds()) {
+    Canvas(modifier.fillMaxWidth().fillMaxHeight(settings.danmakuArea).clipToBounds().testTag(DANMAKU_LAYER_TAG)) {
         val lineH = baseSp.sp.toPx() * 1.45f
         pb.danmaku.laneCount = danmakuLanes(size.height, lineH, settings.danmakuLines)
         if (layouts.size > bullets.size) layouts.keys.retainAll(bullets.toHashSet())
@@ -1360,7 +1361,7 @@ private fun BottomDrawer(vm: AppViewModel, s: PlaySession, modifier: Modifier, i
                             } else {
                                 if (s.actions.collected) "已收藏" else "收藏"
                             }
-                            item { PillButton(collectLabel, { vm.interact(InteractAction.COLLECT) }, selected = s.actions.collected, leading = "★") }
+                            item { PillButton(collectLabel, vm::collectFromPlayer, selected = s.actions.collected, leading = "★") }
                         }
                         if (s.actions.canFollow) {
                             val followLabel = listOf(if (s.actions.followed) "已关注" else "关注", s.author).filter { it.isNotEmpty() }.joinToString(" ")
@@ -2642,7 +2643,7 @@ internal fun shortFeedButtons(
 }
 
 private fun AppViewModel.pressDock(action: DockAction, toggleClean: () -> Unit) = when (action) {
-    is DockAction.Interact -> interact(action.action)
+    is DockAction.Interact -> if (action.action == InteractAction.COLLECT) collectFromPlayer() else interact(action.action)
     DockAction.DownloadCover -> downloadCover(sessionCoverUrl(playback.session))
     DockAction.ShareVideo -> shareCurrentVideo()
     DockAction.DownloadVideo -> toggleVideoDownload()
