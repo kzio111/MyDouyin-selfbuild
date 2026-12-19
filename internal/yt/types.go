@@ -30,6 +30,8 @@ type Config struct {
 	// page ("" without one). Watch asks for it only when YouTube wants a
 	// sign-in, as its bot check of a flagged proxy exit or an age check.
 	WebCookies func() string
+	// OnSessionExpired is called after the active OAuth grant is revoked.
+	OnSessionExpired func()
 	// SponsorBlockURL is the SponsorBlock server SkipSegments asks, ""
 	// for DefaultSponsorBlockURL.
 	SponsorBlockURL string
@@ -201,6 +203,7 @@ type WatchSession struct {
 	ServerABRURL    string
 	UstreamerConfig []byte
 	HLSManifestURL  string
+	LiveTV          bool // Live player response from the authorized TV client.
 	Formats         []Format
 	Subtitles       []SubtitleTrack
 	ClientVersion   string
@@ -247,6 +250,10 @@ type ChannelInfo struct {
 	SubCountText string
 	Description  string
 	Subscribed   bool
+	// Tabs are the tabs the channel's page offers, on a first page; Tab is
+	// the one Videos are from.
+	Tabs         []ChannelTab
+	Tab          ChannelTab
 	Videos       []Video
 	Continuation string
 }
